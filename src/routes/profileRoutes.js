@@ -14,6 +14,8 @@ const {
   getExpertSlots,
   submitMentorApplication,
   reviewMentorApplication,
+  createMentorActivationOrder,
+  verifyMentorActivationPayment,
 } = require('../controllers/profileController');
 
 const { protect, adminOnly } = require('../middlewares/authMiddleware');
@@ -27,9 +29,11 @@ router
   .get(protect, getCurrentUserProfile)
   .post(protect, upsertProfile);
 
-// Mentor Verification & Interview Routes
+// Mentor Verification, Interview & Lifetime One-Time Activation Routes
 router.post('/mentor-application', protect, submitMentorApplication);
 router.put('/mentor-application/:userId/review', protect, adminOnly, reviewMentorApplication);
+router.post('/mentor-activation/create-order', protect, createMentorActivationOrder);
+router.post('/mentor-activation/verify', protect, verifyMentorActivationPayment);
 
 // Live Presence, Signed Cloudinary Uploads & Support
 router.put('/live-status', protect, toggleLiveStatus);

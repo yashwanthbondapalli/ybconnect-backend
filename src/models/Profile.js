@@ -25,10 +25,10 @@ const ProfileSchema = new mongoose.Schema(
     // -- MASTER ROLE (Defaults to 'student' until Mentor Verification is approved) --
     role: { type: String, enum: ['expert', 'student'], default: 'student' },
 
-    // 🚀 MENTOR TRUST, VERIFICATION & INTERVIEW GATE
+// 🚀 MENTOR TRUST, VERIFICATION & LIFETIME ACTIVATION GATE (NO RENEWAL)
     mentorApplicationStatus: {
       type: String,
-      enum: ['none', 'pending', 'interview_scheduled', 'approved', 'rejected'],
+      enum: ['none', 'pending', 'interview_scheduled', 'approved_unpaid', 'approved', 'rejected'],
       default: 'none',
     },
     mentorApplication: {
@@ -47,6 +47,15 @@ const ProfileSchema = new mongoose.Schema(
       adminNotes: { type: String, maxLength: 500 },
       submittedAt: { type: Date },
       reviewedAt: { type: Date },
+    },
+    mentorFeeStatus: {
+      isPaid: { type: Boolean, default: false },
+      amountPaid: { type: Number, default: 0 },
+      pendingOrderId: { type: String, trim: true, default: '' },
+      razorpayOrderId: { type: String, trim: true, default: '' },
+      razorpayPaymentId: { type: String, trim: true, default: '' },
+      paidAt: { type: Date },
+      waivedByAdmin: { type: Boolean, default: false },
     },
 
     // -- BASIC IDENTITY (SHARED) --

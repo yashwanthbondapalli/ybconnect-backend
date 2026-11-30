@@ -1,9 +1,13 @@
 // backend/src/controllers/profileController.js
 const mongoose = require('mongoose');
+const crypto = require('crypto');
+const Razorpay = require('razorpay');
 const cloudinary = require('cloudinary').v2;
 const Profile = require('../models/Profile');
 const User = require('../models/User');
 const CallRequest = require('../models/CallRequest');
+const Organization = require('../models/Organization');
+const PlatformConfig = require('../models/PlatformConfig');
 const generateUniqueSlug = require('../utils/generateSlug');
 const Idea = require('../models/Idea');
 const sendEmail = require('../utils/emailHelper');
@@ -14,6 +18,18 @@ cloudinary.config({
   api_key: process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
+
+const getRazorpayClient = () => {
+  if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+    const err = new Error('Payment gateway is not configured on the server.');
+    err.statusCode = 503;
+    throw err;
+  }
+  return new Razorpay({
+    key_id: process.env.RAZORPAY_KEY_ID,
+    key_secret: process.env.RAZORPAY_KEY_SECRET,
+  });
+};
 
 const PRICING_FLOORS = {
   10: 10,
@@ -30,9 +46,23 @@ const DEFAULT_TIERS = [10, 20, 30, 40, 60].map((d) => ({
   isEnabled: true,
 }));
 
-// Never leak private bank details, personal phone numbers, or admin interview links on public views
+// Never leak private bank details, personal phone numbers, verification records, or fee receipts on public views
 const PUBLIC_PROFILE_EXCLUSIONS =
-  '-accountNumber -ifscCode -razorpayAccountId -phoneNumber -zoomCredentials -mentorApplication';
+  '-accountNumber -ifscCode -razorpayAccountId -phoneNumber -zoomCredentials -mentorApplication -mentorFeeStatus';
+
+const PUBLIC_ORG_CARD_FIELDS = '_id name slug orgType tagline category city logoUrl coverTheme';
+
+const fetchApprovedOrgsForUser = async (userId) => {
+  if (!userId || !mongoose.Types.ObjectId.isValid(userId)) return [];
+  try {
+    return await Organization.find({ owner: userId, status: 'approved' })
+      .select(PUBLIC_ORG_CARD_FIELDS)
+      .sort({ createdAt: -1 })
+      .lean();
+  } catch (e) {
+    return [];
+  }
+};
 
 const escapeRegex = (str) => {
   if (typeof str !== 'string') return '';
@@ -76,7 +106,6 @@ const sanitizeStringArray = (val, maxItems = 25, maxItemLen = 80) => {
   return cleaned;
 };
 
-// Extracts Cloudinary public_id from a secure_url (e.g. "yb_portfolio/project_123_456")
 const extractCloudinaryPublicId = (imageUrl) => {
   if (typeof imageUrl !== 'string' || !imageUrl.includes('res.cloudinary.com')) {
     return null;
@@ -143,7 +172,7 @@ const normalizeSessionPricing = (rawPricing, fallbackRate) => {
   return normalized;
 };
 
-// @desc    Get current logged-in user's own profile (Auto-marks Experts Online on App Open)
+// @desc    Get current logged-in user's own profile (Auto-unlocks if fee === 0 + attaches owned orgs)
 // @route   GET /api/v1/profile/me
 exports.getCurrentUserProfile = async (req, res, next) => {
   try {
@@ -160,6 +189,32 @@ exports.getCurrentUserProfile = async (req, res, next) => {
         success: false,
         error: 'There is no profile for this user',
       });
+    }
+
+    // If admin set mentorVerificationFee to 0 in MongoDB, auto-unlock approved_unpaid mentors immediately
+    if (profile.mentorApplicationStatus === 'approved_unpaid') {
+      const { mentorVerificationFee } = await PlatformConfig.getLiveConfig();
+      if (mentorVerificationFee <= 0 || profile.mentorFeeStatus?.isPaid) {
+        profile.mentorApplicationStatus = 'approved';
+        profile.mentorFeeStatus = {
+          ...(profile.mentorFeeStatus?.toObject?.() || profile.mentorFeeStatus || {}),
+          isPaid: true,
+          amountPaid: profile.mentorFeeStatus?.amountPaid || 0,
+          paidAt: profile.mentorFeeStatus?.paidAt || new Date(),
+          waivedByAdmin: true,
+        };
+        await Profile.updateOne(
+          { _id: profile._id },
+          {
+            $set: {
+              mentorApplicationStatus: 'approved',
+              'mentorFeeStatus.isPaid': true,
+              'mentorFeeStatus.waivedByAdmin': true,
+              'mentorFeeStatus.paidAt': profile.mentorFeeStatus.paidAt,
+            },
+          }
+        );
+      }
     }
 
     // Automatically mark any Expert online when they open the app
@@ -180,9 +235,14 @@ exports.getCurrentUserProfile = async (req, res, next) => {
       );
     }
 
+    const ownedOrganizations = await fetchApprovedOrgsForUser(req.user.id);
+
     res.status(200).json({
       success: true,
-      data: profile,
+      data: {
+        ...profile.toJSON(),
+        ownedOrganizations,
+      },
     });
   } catch (error) {
     next(error);
@@ -236,6 +296,13 @@ exports.submitMentorApplication = async (req, res, next) => {
       return res.status(400).json({
         success: false,
         error: 'Your mentor profile is already verified and unlocked!',
+      });
+    }
+
+    if (existingProfile?.mentorApplicationStatus === 'approved_unpaid') {
+      return res.status(400).json({
+        success: false,
+        error: 'Your mentor application is already approved! Please complete one-time activation to unlock.',
       });
     }
 
@@ -312,7 +379,7 @@ exports.submitMentorApplication = async (req, res, next) => {
         sendEmail({
           email: currentUser.email,
           subject: '🛡️ YB Connect Mentor Application Received - Next Step: 1:1 Interview',
-          message: `Hi ${cleanName},\n\nThank you for applying to become a Verified Mentor on YB Connect!\n\nWe have received your application:\n- Role: ${applicationPayload.designation} at ${applicationPayload.companyName}\n- Domain: ${applicationPayload.category} (${applicationPayload.yearsOfExperience} yrs exp)\n- Preferred Interview Window: ${applicationPayload.preferredInterviewTime}\n\nNext Step:\nOur verification team will review your LinkedIn and credentials and reach out to you on ${applicationPayload.phoneNumber} / email to conduct a quick 10-minute verification interview. Once qualified, your "I Mentor" studio will unlock automatically in the app!\n\nWarm regards,\nYB Connect Verification Team`,
+          message: `Hi ${cleanName},\n\nThank you for applying to become a Verified Mentor on YB Connect!\n\nWe have received your application:\n- Role: ${applicationPayload.designation} at ${applicationPayload.companyName}\n- Domain: ${applicationPayload.category} (${applicationPayload.yearsOfExperience} yrs exp)\n- Preferred Interview Window: ${applicationPayload.preferredInterviewTime}\n\nNext Step:\nOur verification team will review your LinkedIn and credentials and reach out to you on ${applicationPayload.phoneNumber} / email to conduct a quick 10-minute verification interview.\n\nWarm regards,\nYB Connect Verification Team`,
         }),
         sendEmail({
           email: adminEmail,
@@ -335,7 +402,7 @@ exports.submitMentorApplication = async (req, res, next) => {
   }
 };
 
-// @desc    Admin Review Endpoint to Schedule Interview or Approve Mentor
+// @desc    Admin Review Endpoint (Checks live DB fee: if > 0 -> approved_unpaid; if 0 or waiveFee -> approved)
 // @route   PUT /api/v1/profile/mentor-application/:userId/review
 exports.reviewMentorApplication = async (req, res, next) => {
   try {
@@ -344,19 +411,53 @@ exports.reviewMentorApplication = async (req, res, next) => {
       return res.status(400).json({ success: false, error: 'Invalid userId.' });
     }
 
-    const { status, adminNotes, interviewScheduledAt, interviewLink } = req.body;
+    const { status, adminNotes, interviewScheduledAt, interviewLink, waiveFee } = req.body;
 
-    if (!['pending', 'interview_scheduled', 'approved', 'rejected'].includes(status)) {
+    if (
+      !['pending', 'interview_scheduled', 'approved_unpaid', 'approved', 'rejected'].includes(
+        status
+      )
+    ) {
       return res.status(400).json({
         success: false,
-        error: 'Invalid status. Use pending, interview_scheduled, approved, or rejected.',
+        error:
+          'Invalid status. Use pending, interview_scheduled, approved_unpaid, approved, or rejected.',
       });
     }
 
+    const existing = await Profile.findOne({ user: userId });
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Applicant profile not found.' });
+    }
+
+    const { mentorVerificationFee } = await PlatformConfig.getLiveConfig();
+    let finalStatus = status;
+
     const updateFields = {
-      mentorApplicationStatus: status,
       'mentorApplication.reviewedAt': new Date(),
     };
+
+    if (status === 'approved') {
+      const isFreeOrAlreadyPaid =
+        Boolean(waiveFee) ||
+        mentorVerificationFee <= 0 ||
+        Boolean(existing.mentorFeeStatus?.isPaid);
+
+      if (isFreeOrAlreadyPaid) {
+        finalStatus = 'approved';
+        updateFields['mentorFeeStatus.isPaid'] = true;
+        updateFields['mentorFeeStatus.waivedByAdmin'] =
+          Boolean(waiveFee) || mentorVerificationFee <= 0;
+        if (!existing.mentorFeeStatus?.paidAt) {
+          updateFields['mentorFeeStatus.paidAt'] = new Date();
+        }
+      } else {
+        // Requires one-time lifetime activation payment in the app
+        finalStatus = 'approved_unpaid';
+      }
+    }
+
+    updateFields.mentorApplicationStatus = finalStatus;
 
     if (typeof adminNotes === 'string') {
       updateFields['mentorApplication.adminNotes'] = adminNotes.trim().slice(0, 500);
@@ -376,22 +477,18 @@ exports.reviewMentorApplication = async (req, res, next) => {
       { new: true }
     ).populate('user', 'name email slug');
 
-    if (!profile) {
-      return res.status(404).json({ success: false, error: 'Applicant profile not found.' });
-    }
-
     try {
       const candidateName = profile.user?.name || 'Mentor Candidate';
       const candidateEmail = profile.user?.email;
 
-      if (status === 'interview_scheduled') {
+      if (finalStatus === 'interview_scheduled') {
         await Promise.all([
           sendPushNotification(
             userId,
             '📅 Mentor Interview Scheduled!',
             `Your YB Connect verification interview is scheduled${
               interviewScheduledAt ? ` for ${interviewScheduledAt}` : ''
-            }. Open Profile Studio for details!`
+            }. Open Profile Setup for details!`
           ),
           candidateEmail &&
             sendEmail({
@@ -401,37 +498,51 @@ exports.reviewMentorApplication = async (req, res, next) => {
                 interviewScheduledAt || 'As coordinated with our team'
               }\n${interviewLink ? `- Meeting Link: ${interviewLink}\n` : ''}${
                 adminNotes ? `- Note from Team: ${adminNotes}\n` : ''
-              }\nOnce the interview is completed, we will unlock your Mentor Studio inside the YB Connect app.\n\nBest regards,\nYB Connect Team`,
+              }\nBest regards,\nYB Connect Team`,
             }),
         ]);
-      } else if (status === 'approved') {
+      } else if (finalStatus === 'approved_unpaid') {
+        await Promise.all([
+          sendPushNotification(
+            userId,
+            '🎉 Mentor Verification Approved!',
+            `You passed! Open Profile Setup to complete the one-time ₹${mentorVerificationFee} lifetime activation and unlock your Mentor Studio.`
+          ),
+          candidateEmail &&
+            sendEmail({
+              email: candidateEmail,
+              subject: '🎉 Approved! Activate Your Lifetime YB Connect Mentor Studio',
+              message: `Hi ${candidateName},\n\nCongratulations on passing our Mentor Verification!\n\nFinal Step: Open YB Connect -> Edit Profile -> Mentor tab and complete the one-time ₹${mentorVerificationFee} lifetime activation fee (no annual renewals ever). Your Mentor Studio will unlock immediately after payment.\n\nWarm regards,\nYB Connect Team`,
+            }),
+        ]);
+      } else if (finalStatus === 'approved') {
         await Promise.all([
           sendPushNotification(
             userId,
             '🎉 Mentor Studio Unlocked!',
-            'Congratulations! You passed the YB Connect verification interview. You can now publish your Mentor profile!'
+            'Congratulations! Your Verified Mentor Studio is now 100% unlocked for life. Publish your Mentor profile now!'
           ),
           candidateEmail &&
             sendEmail({
               email: candidateEmail,
               subject: '🎉 Congratulations! Your YB Connect Mentor Studio is Now Unlocked',
-              message: `Hi ${candidateName},\n\nCongratulations on qualifying through our Mentor Verification Interview!\n\nYour "I Mentor (Expert)" studio is now 100% UNLOCKED in the YB Connect app.\n\nWelcome to the YB Connect Verified Mentor network!\n\nWarm regards,\nYB Connect Team`,
+              message: `Hi ${candidateName},\n\nCongratulations on qualifying through our Mentor Verification!\n\nYour Verified Mentor Studio is now 100% UNLOCKED in the YB Connect app.\n\nWelcome to the YB Connect Verified Mentor network!\n\nWarm regards,\nYB Connect Team`,
             }),
         ]);
-      } else if (status === 'rejected') {
+      } else if (finalStatus === 'rejected') {
         await Promise.all([
           sendPushNotification(
             userId,
             'Update on Your Mentor Application',
-            'Please check Profile Studio for feedback on your mentor verification request.'
+            'Please check Profile Setup for feedback on your mentor verification request.'
           ),
           candidateEmail &&
             sendEmail({
               email: candidateEmail,
               subject: 'Update on Your YB Connect Mentor Application',
-              message: `Hi ${candidateName},\n\nThank you for taking the time to apply as a mentor on YB Connect.\n\nAt this stage, we are unable to approve your mentor profile.${
+              message: `Hi ${candidateName},\n\nThank you for applying as a mentor on YB Connect.\n\nAt this stage, we are unable to approve your mentor profile.${
                 adminNotes ? `\n\nFeedback from our team: ${adminNotes}` : ''
-              }\n\nYou can update your details and re-apply from Profile Studio whenever you are ready.\n\nBest regards,\nYB Connect Team`,
+              }\n\nYou can update your details and re-apply from Profile Setup whenever you are ready.\n\nBest regards,\nYB Connect Team`,
             }),
         ]);
       }
@@ -441,8 +552,194 @@ exports.reviewMentorApplication = async (req, res, next) => {
 
     return res.status(200).json({
       success: true,
-      message: `Mentor application status updated to "${status}".`,
+      message: `Mentor application status updated to "${finalStatus}".`,
       data: profile,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Create One-Time Razorpay Order for Approved Mentor Lifetime Unlock (Auto-unlocks if fee === 0)
+// @route   POST /api/v1/profile/mentor-activation/create-order
+exports.createMentorActivationOrder = async (req, res, next) => {
+  try {
+    const profile = await Profile.findOne({ user: req.user.id }).populate(
+      'user',
+      'name email slug phoneNumber'
+    );
+
+    if (!profile) {
+      return res.status(404).json({ success: false, error: 'Profile not found.' });
+    }
+
+    if (profile.mentorApplicationStatus === 'approved') {
+      return res.status(200).json({
+        success: true,
+        alreadyUnlocked: true,
+        data: profile,
+      });
+    }
+
+    if (profile.mentorApplicationStatus !== 'approved_unpaid') {
+      return res.status(400).json({
+        success: false,
+        error: 'Mentor application must be approved before activation.',
+      });
+    }
+
+    const { mentorVerificationFee, currency } = await PlatformConfig.getLiveConfig();
+
+    // If fee was set to 0 in MongoDB, unlock immediately with no payment!
+    if (mentorVerificationFee <= 0) {
+      profile.mentorApplicationStatus = 'approved';
+      profile.mentorFeeStatus = {
+        isPaid: true,
+        amountPaid: 0,
+        pendingOrderId: '',
+        razorpayOrderId: '',
+        razorpayPaymentId: '',
+        paidAt: new Date(),
+        waivedByAdmin: true,
+      };
+      await profile.save();
+
+      return res.status(200).json({
+        success: true,
+        freeUnlocked: true,
+        message: 'Mentor Studio unlocked for free!',
+        data: profile,
+      });
+    }
+
+    const razorpay = getRazorpayClient();
+    const amountPaise = mentorVerificationFee * 100;
+    const order = await razorpay.orders.create({
+      amount: amountPaise,
+      currency: currency || 'INR',
+      receipt: `m_act_${String(req.user.id).slice(-8)}_${Date.now().toString().slice(-6)}`,
+      notes: {
+        purpose: 'mentor_lifetime_activation',
+        userId: String(req.user.id),
+      },
+    });
+
+    await Profile.updateOne(
+      { _id: profile._id },
+      { $set: { 'mentorFeeStatus.pendingOrderId': order.id } }
+    );
+
+    return res.status(200).json({
+      success: true,
+      freeUnlocked: false,
+      data: {
+        orderId: order.id,
+        amount: mentorVerificationFee,
+        amountPaise,
+        currency: order.currency || 'INR',
+        keyId: process.env.RAZORPAY_KEY_ID,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Verify One-Time Razorpay Payment & Unlock Mentor Studio for Life
+// @route   POST /api/v1/profile/mentor-activation/verify
+exports.verifyMentorActivationPayment = async (req, res, next) => {
+  try {
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({
+        success: false,
+        error: 'Incomplete payment verification payload.',
+      });
+    }
+
+    const profile = await Profile.findOne({ user: req.user.id }).populate(
+      'user',
+      'name email slug phoneNumber'
+    );
+    if (!profile) {
+      return res.status(404).json({ success: false, error: 'Profile not found.' });
+    }
+
+    if (profile.mentorApplicationStatus === 'approved') {
+      return res.status(200).json({
+        success: true,
+        message: 'Mentor Studio is already unlocked.',
+        data: profile,
+      });
+    }
+
+    // Anti-replay check: ensure orderId matches the activation order generated for this user
+    if (
+      !profile.mentorFeeStatus?.pendingOrderId ||
+      profile.mentorFeeStatus.pendingOrderId !== String(razorpay_order_id)
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Order mismatch. Please restart activation.',
+      });
+    }
+
+    const expectedSignature = crypto
+      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest('hex');
+
+    const sigBuf = Buffer.from(String(razorpay_signature), 'utf8');
+    const expBuf = Buffer.from(expectedSignature, 'utf8');
+
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid payment signature. Activation rejected.',
+      });
+    }
+
+    const { mentorVerificationFee } = await PlatformConfig.getLiveConfig();
+
+    const updatedProfile = await Profile.findOneAndUpdate(
+      { _id: profile._id },
+      {
+        $set: {
+          mentorApplicationStatus: 'approved',
+          'mentorFeeStatus.isPaid': true,
+          'mentorFeeStatus.amountPaid': mentorVerificationFee,
+          'mentorFeeStatus.pendingOrderId': '',
+          'mentorFeeStatus.razorpayOrderId': String(razorpay_order_id),
+          'mentorFeeStatus.razorpayPaymentId': String(razorpay_payment_id),
+          'mentorFeeStatus.paidAt': new Date(),
+          'mentorFeeStatus.waivedByAdmin': false,
+        },
+      },
+      { new: true }
+    ).populate('user', 'name email slug phoneNumber');
+
+    try {
+      if (updatedProfile.user?.email) {
+        await sendEmail({
+          email: updatedProfile.user.email,
+          subject: '🎉 Mentor Studio Activated for Life — YB Connect',
+          message: `Hi ${updatedProfile.user.name},\n\nYour one-time verification activation payment (₹${mentorVerificationFee}) was received (Payment ID: ${razorpay_payment_id}).\n\nYour Verified Mentor Studio is now unlocked for life with zero renewal fees. Complete your profile and go live!\n\nWarm regards,\nYB Connect Team`,
+        });
+      }
+    } catch (emailErr) {
+      console.error('Mentor activation email warning:', emailErr.message);
+    }
+
+    const ownedOrganizations = await fetchApprovedOrgsForUser(req.user.id);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Payment verified! Your Mentor Studio is now unlocked for life.',
+      data: {
+        ...updatedProfile.toJSON(),
+        ownedOrganizations,
+      },
     });
   } catch (error) {
     next(error);
@@ -521,7 +818,9 @@ exports.upsertProfile = async (req, res, next) => {
       return res.status(403).json({
         success: false,
         error:
-          'Mentor Verification Required: Please submit your mentor verification request and complete the 1:1 interview before publishing a Mentor profile.',
+          existingProfile?.mentorApplicationStatus === 'approved_unpaid'
+            ? 'Please complete the one-time activation payment to unlock your Mentor Studio.'
+            : 'Mentor Verification Required: Please submit your mentor verification request and complete approval before publishing a Mentor profile.',
       });
     }
 
@@ -546,7 +845,6 @@ exports.upsertProfile = async (req, res, next) => {
         : 499;
     }
 
-    // Validate profileImage URL
     let safeProfileImage = existingProfile?.profileImage || 'default-avatar.png';
     if (
       typeof profileImage === 'string' &&
@@ -555,7 +853,6 @@ exports.upsertProfile = async (req, res, next) => {
       safeProfileImage = profileImage.trim();
     }
 
-    // Build $set safely: only overwrite fields explicitly provided so partial updates never wipe data
     const profileFields = {
       user: req.user.id,
       role: effectiveRole,
@@ -565,7 +862,6 @@ exports.upsertProfile = async (req, res, next) => {
       'zoomCredentials.isConnected': true,
     };
 
-    // Shared & Expert String Fields
     if (designation !== undefined) profileFields.designation = sanitizeString(designation, 100);
     if (companyName !== undefined) profileFields.companyName = sanitizeString(companyName, 100);
     if (shortDescription !== undefined) {
@@ -588,7 +884,6 @@ exports.upsertProfile = async (req, res, next) => {
       profileFields.yearsOfExperience = Math.max(0, Math.min(60, Number(yearsOfExperience) || 0));
     }
 
-    // Shared Education & Credentials (Now saved for both Experts & Learners)
     if (university !== undefined) profileFields.university = sanitizeString(university, 140);
     if (major !== undefined) profileFields.major = sanitizeString(major, 120);
     if (minor !== undefined) profileFields.minor = sanitizeString(minor, 120);
@@ -597,7 +892,6 @@ exports.upsertProfile = async (req, res, next) => {
       profileFields.certifications = sanitizeString(certifications, 2000);
     }
 
-    // Learner / Student Fields (Universal)
     if (learnerStage !== undefined) profileFields.learnerStage = sanitizeString(learnerStage, 60);
     if (learningGoals !== undefined) {
       profileFields.learningGoals = sanitizeString(learningGoals, 400);
@@ -650,7 +944,6 @@ exports.upsertProfile = async (req, res, next) => {
       };
     }
 
-    // Array / Chip Fields (Deduplicated & Length-Capped)
     if (skills !== undefined) profileFields.skills = sanitizeStringArray(skills, 25, 50);
     if (techSkills !== undefined) {
       profileFields.techSkills = sanitizeStringArray(techSkills, 25, 50);
@@ -680,7 +973,6 @@ exports.upsertProfile = async (req, res, next) => {
       profileFields.portfolio = safeJsonParse(portfolio, []);
     }
 
-    // Clean Social & Proof Links (Includes YouTube; keeps GitHub/Coding link for Learners)
     if (socialLinks && typeof socialLinks === 'object') {
       const existingLinks = existingProfile?.socialLinks || {};
       profileFields.socialLinks = {
@@ -721,7 +1013,6 @@ exports.upsertProfile = async (req, res, next) => {
       { returnDocument: 'after', upsert: true, setDefaultsOnInsert: true }
     ).populate('user', 'name email slug phoneNumber');
 
-    // Automatically delete removed or replaced portfolio images from Cloudinary
     if (portfolio !== undefined && Array.isArray(existingProfile?.portfolio)) {
       try {
         const newPublicIds = new Set(
@@ -742,7 +1033,6 @@ exports.upsertProfile = async (req, res, next) => {
       }
     }
 
-    // Automatically clean up legacy profile photo if replaced by a different Cloudinary public_id
     if (existingProfile?.profileImage && safeProfileImage) {
       const oldAvatarPubId = extractCloudinaryPublicId(existingProfile.profileImage);
       const newAvatarPubId = extractCloudinaryPublicId(safeProfileImage);
@@ -767,14 +1057,22 @@ exports.upsertProfile = async (req, res, next) => {
       console.error('Failed to sync past ideas:', syncError);
     }
 
-    res.status(200).json({ success: true, data: profile });
+    const ownedOrganizations = await fetchApprovedOrgsForUser(req.user.id);
+
+    res.status(200).json({
+      success: true,
+      data: {
+        ...profile.toJSON(),
+        ownedOrganizations,
+      },
+    });
   } catch (error) {
     console.error('Profile Upsert Error:', error);
     next(error);
   }
 };
 
-// @desc    Get profile by user ID (Public View — Private Fields Excluded)
+// @desc    Get profile by user ID (Public View — Private Fields Excluded + Verified Orgs Attached)
 // @route   GET /api/v1/profile/user/:userId
 exports.getProfileByUserId = async (req, res, next) => {
   try {
@@ -790,13 +1088,21 @@ exports.getProfileByUserId = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Profile not found for this user' });
     }
 
-    res.status(200).json({ success: true, data: profile });
+    const ownedOrganizations = await fetchApprovedOrgsForUser(req.params.userId);
+
+    res.status(200).json({
+      success: true,
+      data: {
+        ...profile.toJSON(),
+        ownedOrganizations,
+      },
+    });
   } catch (error) {
     next(error);
   }
 };
 
-// @desc    Get profile by slug (Public View — Private Fields Excluded)
+// @desc    Get profile by slug (Public View — Private Fields Excluded + Verified Orgs Attached)
 // @route   GET /api/v1/profile/slug/:slug
 exports.getProfileBySlug = async (req, res) => {
   try {
@@ -810,6 +1116,8 @@ exports.getProfileBySlug = async (req, res) => {
       .select(PUBLIC_PROFILE_EXCLUSIONS)
       .populate('user', 'name slug');
 
+    const ownedOrganizations = await fetchApprovedOrgsForUser(user._id);
+
     if (!profile) {
       return res.status(200).json({
         success: true,
@@ -822,18 +1130,25 @@ exports.getProfileBySlug = async (req, res) => {
           hourlyRate: 499,
           sessionPricing: DEFAULT_TIERS,
           profileImage: 'default-avatar.png',
+          ownedOrganizations,
         },
       });
     }
 
-    res.status(200).json({ success: true, data: profile });
+    res.status(200).json({
+      success: true,
+      data: {
+        ...profile.toJSON(),
+        ownedOrganizations,
+      },
+    });
   } catch (error) {
     console.error('Error fetching profile by slug:', error);
     res.status(500).json({ success: false, message: 'Server error' });
   }
 };
 
-// @desc    Get profile by either User ID or Profile ID (Public View)
+// @desc    Get profile by either User ID or Profile ID (Public View + Verified Orgs Attached)
 // @route   GET /api/v1/profile/any/:id
 exports.getProfileByAnyId = async (req, res, next) => {
   try {
@@ -853,7 +1168,17 @@ exports.getProfileByAnyId = async (req, res, next) => {
     if (!profile) {
       return res.status(404).json({ success: false, error: 'Profile not found' });
     }
-    res.status(200).json({ success: true, data: profile });
+
+    const ownerUserId = profile.user?._id || profile.user;
+    const ownedOrganizations = await fetchApprovedOrgsForUser(ownerUserId);
+
+    res.status(200).json({
+      success: true,
+      data: {
+        ...profile.toJSON(),
+        ownedOrganizations,
+      },
+    });
   } catch (error) {
     next(error);
   }
@@ -909,14 +1234,12 @@ exports.getStudentTalent = async (req, res) => {
       query.studentLookingFor = { $regex: safeIntent, $options: 'i' };
     }
 
-    // 1. Fetch profiles matching role and intent
     const students = await Profile.find(query)
       .select(PUBLIC_PROFILE_EXCLUSIONS)
       .sort({ createdAt: -1 })
       .limit(50)
       .lean();
 
-    // 2. Fetch active users manually to avoid Mongoose populate match casting errors
     const userIds = students.map((s) => s.user).filter(Boolean);
     const activeUsers = await User.collection
       .find({
@@ -930,7 +1253,6 @@ exports.getStudentTalent = async (req, res) => {
       activeUsers.map((u) => [String(u._id), { _id: u._id, name: u.name, slug: u.slug }])
     );
 
-    // 3. Attach user details and filter out inactive accounts
     const validStudents = students
       .map((s) => ({
         ...s,
@@ -949,7 +1271,7 @@ exports.getStudentTalent = async (req, res) => {
   }
 };
 
-// @desc    Auto-save just the profile picture (Cleans up legacy asset if public_id changed)
+// @desc    Auto-save just the profile picture
 // @route   PATCH /api/v1/profile/image
 exports.updateProfileImage = async (req, res) => {
   try {
@@ -1025,7 +1347,6 @@ exports.getUploadSignature = async (req, res) => {
       const existingPubId = extractCloudinaryPublicId(req.query.existingUrl);
       const userPrefix = `yb_portfolio/project_${req.user.id}_`;
 
-      // If editing an existing signed portfolio cover owned by this user, overwrite it in-place
       if (existingPubId && existingPubId.startsWith(userPrefix)) {
         publicId = existingPubId;
         overwrite = 'true';
@@ -1131,10 +1452,8 @@ exports.getExpertSlots = async (req, res) => {
     }
 
     const requestedDuration = Number(req.query.duration) || 30;
-
     const profile = await Profile.findOne({ user: expertId });
 
-    // Fallback: If mentor hasn't configured schedule rules yet, provide default 10 AM - 6 PM IST slots
     let days = profile?.scheduleRules?.days;
     if (!profile || !profile.scheduleRules || !Array.isArray(days) || days.length === 0) {
       days = [1, 2, 3, 4, 5].map((d) => ({
@@ -1157,7 +1476,6 @@ exports.getExpertSlots = async (req, res) => {
     const minimumBookableMs = now.getTime() + 10 * 60 * 1000;
     const horizonMs = now.getTime() + 14 * 24 * 60 * 60 * 1000;
 
-    // Use native collection find to prevent any Mongoose query cast errors
     const existingRequests = await CallRequest.collection
       .find({
         recipient: new mongoose.Types.ObjectId(expertId),
@@ -1214,7 +1532,6 @@ exports.getExpertSlots = async (req, res) => {
         const [startHour, startMin] = window.start.split(':').map(Number);
         const [endHour, endMin] = window.end.split(':').map(Number);
 
-        // Construct IST date safely by parsing UTC offset parts
         const baseIsoString = `${dateStr}T00:00:00.000+05:30`;
         const baseEpochMs = new Date(baseIsoString).getTime();
 
@@ -1225,7 +1542,6 @@ exports.getExpertSlots = async (req, res) => {
 
         while (candidateStartMs + sessionMs <= windowEndMs) {
           const candidateEndMs = candidateStartMs + sessionMs;
-
           const isPastNoticePeriod = candidateStartMs >= minimumBookableMs;
           const hasOverlap = bookedIntervals.some(
             (interval) => candidateStartMs < interval.endMs && candidateEndMs > interval.startMs

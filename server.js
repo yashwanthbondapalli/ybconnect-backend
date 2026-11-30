@@ -34,6 +34,7 @@ const zoomRoutes = require('./src/routes/zoomRoutes');
 const livekitRoutes = require('./src/routes/livekitRoutes');
 const profileReportRoutes = require('./src/routes/profileReportRoutes');
 const dashboardRoutes = require('./src/routes/dashboardRoutes');
+const organizationRoutes = require('./src/routes/organizationRoutes');
 
 const app = express();
 
@@ -81,6 +82,7 @@ const apiLimiter = rateLimit({
 app.use('/api/', apiLimiter);
 
 app.use(cors({ origin: '*' }));
+
 
 // Parse JSON with a strict 1MB limit and preserve rawBody for webhook HMAC verification
 app.use(
@@ -149,6 +151,7 @@ app.use('/api/v1/reports', reportRoutes);
 app.use('/api/v1/payments', paymentRoutes);
 app.use('/api/v1/payment', paymentRoutes); // Alias so both /payment and /payments work
 app.use('/api/v1/livekit', livekitRoutes);
+app.use('/api/v1/organizations', organizationRoutes);
 app.use('/api/v1/zoom', zoomRoutes);
 app.use('/api/v1/profile-reports', profileReportRoutes);
 
