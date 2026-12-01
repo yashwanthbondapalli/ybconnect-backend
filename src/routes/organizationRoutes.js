@@ -1,6 +1,7 @@
 // backend/src/routes/organizationRoutes.js
 const express = require('express');
 const {
+  getAllOrganizations,
   getMyOrganizations,
   applyForOrganization,
   reviewOrganization,
@@ -29,6 +30,7 @@ router.put('/:id', protect, updateOrganization);
 router.delete('/:id', protect, deleteOrganization);
 
 // Public Discovery Routes
+router.get('/', getAllOrganizations);
 router.get('/user/:userId', getOrganizationsByUser);
 router.get('/:idOrSlug', getOrganizationPublic);
 

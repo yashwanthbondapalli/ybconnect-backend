@@ -1,7 +1,14 @@
 // backend/src/controllers/ideaController.js
 const mongoose = require('mongoose');
+const cloudinary = require('cloudinary').v2;
 const Idea = require('../models/Idea');
 const Profile = require('../models/Profile');
+
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET,
+});
 
 const escapeRegex = (str) => {
   if (typeof str !== 'string') return '';
@@ -9,7 +16,8 @@ const escapeRegex = (str) => {
 };
 
 const VALID_JOB_TYPES = ['Full-Time', 'Internship', 'Referral', 'Contract', 'Freelance'];
-const VALID_WORK_MODES = ['Remote', 'Hybrid', 'On-Site'];
+const VALID_EVENT_TYPES = ['Meetup', 'Workshop', 'Hackathon', 'Webinar', 'Conference', 'Open Mic'];
+const VALID_WORK_MODES = ['Remote', 'Hybrid', 'On-Site', 'In-Person', 'Online'];
 const VALID_CATEGORIES = [
   'Technology',
   'Engineering',
@@ -22,7 +30,6 @@ const VALID_CATEGORIES = [
   'Other',
 ];
 
-// Blocked URL shorteners & high-risk TLDs commonly used in fake/phishing links
 const BLOCKED_SHORTENERS = [
   'bit.ly',
   'tinyurl.com',
@@ -38,18 +45,42 @@ const BLOCKED_SHORTENERS = [
 ];
 const SUSPICIOUS_TLDS = ['.tk', '.ml', '.ga', '.cf', '.gq', '.zip', '.mov', '.top', '.xyz'];
 
-const validateJobApplicationLink = (rawLink) => {
+const extractCloudinaryPublicId = (imageUrl) => {
+  if (typeof imageUrl !== 'string' || !imageUrl.includes('res.cloudinary.com')) {
+    return null;
+  }
+  const cleanUrl = imageUrl.split('?')[0];
+  const match = cleanUrl.match(/\/upload\/(?:v\d+\/)?(.+?)\.[a-zA-Z0-9]+$/);
+  return match ? match[1] : null;
+};
+
+const destroyCloudinaryAsset = async (publicId) => {
+  if (!publicId || !process.env.CLOUDINARY_API_SECRET) return;
+  try {
+    await cloudinary.uploader.destroy(publicId, { invalidate: true });
+  } catch (err) {
+    console.error(`Event poster Cloudinary destroy warning (${publicId}):`, err.message);
+  }
+};
+
+const sanitizeHttpsImage = (val) => {
+  if (typeof val !== 'string') return '';
+  const clean = val.trim();
+  return clean.startsWith('https://') ? clean.slice(0, 500) : '';
+};
+
+const validateExternalLink = (rawLink, isEvent = false) => {
+  const label = isEvent ? 'Event registration link' : 'Job application link';
   if (!rawLink || typeof rawLink !== 'string' || !rawLink.trim()) {
-    return { isValid: false, error: 'Job application link is required.' };
+    return { isValid: false, error: `${label} is required.` };
   }
 
   const trimmed = rawLink.trim();
 
-  // Block dangerous schemes
   if (/^(javascript:|data:|vbscript:|file:|http:\/\/)/i.test(trimmed)) {
     return {
       isValid: false,
-      error: 'Insecure link detected. Only secure https:// job links are allowed.',
+      error: 'Insecure link detected. Only secure https:// links are allowed.',
     };
   }
 
@@ -59,7 +90,12 @@ const validateJobApplicationLink = (rawLink) => {
   try {
     parsed = new URL(normalizedUrl);
   } catch (e) {
-    return { isValid: false, error: 'Invalid URL format. Example: https://company.com/careers' };
+    return {
+      isValid: false,
+      error: isEvent
+        ? 'Invalid URL format. Example: https://lu.ma/your-event'
+        : 'Invalid URL format. Example: https://company.com/careers',
+    };
   }
 
   if (parsed.protocol !== 'https:') {
@@ -68,7 +104,6 @@ const validateJobApplicationLink = (rawLink) => {
 
   const hostname = parsed.hostname.toLowerCase();
 
-  // Reject raw IP addresses (e.g. https://192.168.1.1/login)
   if (/^(\d{1,3}\.){3}\d{1,3}$/.test(hostname) || hostname === 'localhost') {
     return {
       isValid: false,
@@ -76,24 +111,21 @@ const validateJobApplicationLink = (rawLink) => {
     };
   }
 
-  // Require valid domain dot structure
   if (!hostname.includes('.') || hostname.startsWith('.') || hostname.endsWith('.')) {
-    return { isValid: false, error: 'Please enter a valid company domain name.' };
+    return { isValid: false, error: 'Please enter a valid domain name.' };
   }
 
-  // Block masked URL shorteners
   if (BLOCKED_SHORTENERS.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`))) {
     return {
       isValid: false,
-      error: 'Shortened links (bit.ly, tinyurl, etc.) are blocked. Please paste the direct job URL.',
+      error: 'Shortened links (bit.ly, tinyurl, etc.) are blocked. Please paste the direct link.',
     };
   }
 
-  // Block high-risk phishing TLDs
   if (SUSPICIOUS_TLDS.some((tld) => hostname.endsWith(tld))) {
     return {
       isValid: false,
-      error: 'This domain extension is flagged as unsafe. Please use an official career/company link.',
+      error: 'This domain extension is flagged as unsafe. Please use an official link.',
     };
   }
 
@@ -105,80 +137,156 @@ const countWords = (text) => {
   return text.trim().split(/\s+/).filter(Boolean).length;
 };
 
-// @desc    Create a new Job Post (STRICTLY VERIFIED EXPERTS ONLY)
-// @route   POST /api/v1/ideas
-exports.createIdea = async (req, res) => {
-  try {
-    const userProfile = await Profile.findOne({ user: req.user._id }).populate('user', 'name');
+const isVerifiedMentorProfile = (profile) =>
+  Boolean(
+    profile &&
+      profile.role === 'expert' &&
+      profile.mentorApplicationStatus === 'approved'
+  );
 
-    if (
-      !userProfile ||
-      userProfile.role !== 'expert' ||
-      userProfile.mentorApplicationStatus !== 'approved'
-    ) {
-      return res.status(403).json({
+// @desc    Signed Cloudinary Upload Signature for Event Poster (Open to All Authenticated Users)
+// @route   GET /api/v1/ideas/poster-signature?existingUrl=...
+exports.getEventPosterSignature = async (req, res) => {
+  try {
+    const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
+    const apiKey = process.env.CLOUDINARY_API_KEY;
+    const apiSecret = process.env.CLOUDINARY_API_SECRET;
+
+    if (!cloudName || !apiKey || !apiSecret) {
+      return res.status(503).json({
         success: false,
-        error: 'Access Denied: Only verified mentors can post job opportunities.',
+        error: 'Image upload service is not configured on the server.',
       });
     }
 
-    let {
-      jobTitle,
-      companyName,
-      jobType,
-      workMode,
-      location,
-      stipendOrSalary,
-      experienceRequired,
-      skillsRequired,
-      applyLink,
-      category,
-      message,
-    } = req.body;
+    const timestamp = Math.round(Date.now() / 1000);
+    const existingPubId = extractCloudinaryPublicId(req.query.existingUrl);
+    const userPrefix = `yb_events/poster_${req.user._id}_`;
 
-    const cleanTitle = typeof jobTitle === 'string' ? jobTitle.trim().slice(0, 140) : '';
+    let publicId;
+    let overwrite;
+    if (existingPubId && existingPubId.startsWith(userPrefix)) {
+      publicId = existingPubId;
+      overwrite = 'true';
+    } else {
+      publicId = `${userPrefix}${timestamp}_${Math.floor(Math.random() * 1000)}`;
+      overwrite = 'false';
+    }
+
+    const signature = cloudinary.utils.api_sign_request(
+      { overwrite, public_id: publicId, timestamp },
+      apiSecret
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        cloudName,
+        apiKey,
+        signature,
+        timestamp: String(timestamp),
+        publicId,
+        overwrite,
+      },
+    });
+  } catch (error) {
+    console.error('Event Poster Sign Error:', error);
+    return res.status(500).json({
+      success: false,
+      error: 'Could not generate poster upload signature.',
+    });
+  }
+};
+
+// @desc    Create a new Job (Verified Mentors Only) or Event / Meetup (Open to All Users)
+// @route   POST /api/v1/ideas
+exports.createIdea = async (req, res) => {
+  try {
+    const body = req.body || {};
+    const postType = body.postType === 'event' ? 'event' : 'job';
+    const isEvent = postType === 'event';
+
+    const userProfile = await Profile.findOne({ user: req.user._id }).populate('user', 'name');
+    const isMentor = isVerifiedMentorProfile(userProfile);
+
+    // STRICTLY VERIFIED MENTORS ONLY FOR JOBS; EVENTS ARE OPEN TO STUDENTS & MENTORS
+    if (!isEvent && !isMentor) {
+      return res.status(403).json({
+        success: false,
+        error: 'Access Denied: Only verified mentors can post job openings.',
+      });
+    }
+
+    const cleanTitle =
+      typeof body.jobTitle === 'string' ? body.jobTitle.trim().slice(0, 140) : '';
     const cleanCompany =
-      typeof companyName === 'string' && companyName.trim()
-        ? companyName.trim().slice(0, 120)
+      typeof body.companyName === 'string' && body.companyName.trim()
+        ? body.companyName.trim().slice(0, 120)
         : userProfile?.companyName || '';
-    const cleanSalary =
-      typeof stipendOrSalary === 'string' ? stipendOrSalary.trim().slice(0, 100) : '';
+    const cleanSalaryOrFee =
+      typeof body.stipendOrSalary === 'string'
+        ? body.stipendOrSalary.trim().slice(0, 100)
+        : isEvent
+        ? 'Free'
+        : '';
     const cleanLocation =
-      typeof location === 'string' && location.trim()
-        ? location.trim().slice(0, 120)
+      typeof body.location === 'string' && body.location.trim()
+        ? body.location.trim().slice(0, 140)
         : userProfile?.city || 'India';
     const cleanExperience =
-      typeof experienceRequired === 'string' && experienceRequired.trim()
-        ? experienceRequired.trim().slice(0, 100)
+      typeof body.experienceRequired === 'string' && body.experienceRequired.trim()
+        ? body.experienceRequired.trim().slice(0, 100)
+        : isEvent
+        ? 'Open to All'
         : 'Fresher / Open';
-    const cleanMessage = typeof message === 'string' ? message.trim() : '';
+    const cleanMessage = typeof body.message === 'string' ? body.message.trim() : '';
+
+    const cleanEventDate =
+      typeof body.eventDate === 'string' ? body.eventDate.trim().slice(0, 60) : '';
+    const cleanEventTime =
+      typeof body.eventTime === 'string' ? body.eventTime.trim().slice(0, 60) : '';
+    const cleanEventBannerUrl = isEvent ? sanitizeHttpsImage(body.eventBannerUrl) : '';
 
     if (!cleanTitle) {
-      return res.status(400).json({ success: false, error: 'Job Role / Title is required.' });
+      return res.status(400).json({
+        success: false,
+        error: isEvent ? 'Event Title is required.' : 'Job Role / Title is required.',
+      });
     }
     if (!cleanCompany) {
-      return res.status(400).json({ success: false, error: 'Company Name is required.' });
+      return res.status(400).json({
+        success: false,
+        error: isEvent ? 'Community / Host Name is required.' : 'Company Name is required.',
+      });
     }
-    if (!cleanSalary) {
+    if (isEvent && !cleanEventDate) {
+      return res.status(400).json({
+        success: false,
+        error: 'Event Date is required (e.g. Sat, 14 Dec 2026).',
+      });
+    }
+    if (!isEvent && !cleanSalaryOrFee) {
       return res.status(400).json({
         success: false,
         error: 'Salary / Stipend is required (e.g., ₹12 LPA or ₹25,000/month).',
       });
     }
     if (!cleanMessage) {
-      return res.status(400).json({ success: false, error: 'Job Description is required.' });
+      return res.status(400).json({
+        success: false,
+        error: isEvent ? 'Event agenda / description is required.' : 'Job Description is required.',
+      });
     }
 
     const wordCount = countWords(cleanMessage);
     if (wordCount > 2000 || cleanMessage.length > 15000) {
       return res.status(400).json({
         success: false,
-        error: `Job description exceeds the 2000-word limit (Currently ${wordCount} words).`,
+        error: `Description exceeds the 2000-word limit (Currently ${wordCount} words).`,
       });
     }
 
-    // Validate job link security
-    const linkCheck = validateJobApplicationLink(applyLink);
+    const linkCheck = validateExternalLink(body.applyLink, isEvent);
     if (!linkCheck.isValid) {
       return res.status(400).json({ success: false, error: linkCheck.error });
     }
@@ -198,48 +306,65 @@ exports.createIdea = async (req, res) => {
     if (recentIdeas.length >= 15) {
       return res.status(429).json({
         success: false,
-        error: 'Daily limit reached. You can post up to 15 job opportunities per day.',
+        error: 'Daily limit reached. You can publish up to 15 posts per day.',
       });
     }
 
     if (recentIdeas.length > 0 && new Date(recentIdeas[0].createdAt) > twentySecondsAgo) {
       return res.status(429).json({
         success: false,
-        error: 'Please wait 20 seconds before posting another job.',
+        error: 'Please wait 20 seconds before posting again.',
       });
     }
 
     let parsedSkills = [];
-    if (Array.isArray(skillsRequired)) {
-      parsedSkills = skillsRequired
+    if (Array.isArray(body.skillsRequired)) {
+      parsedSkills = body.skillsRequired
         .map((s) => String(s).trim())
         .filter(Boolean)
         .slice(0, 15);
-    } else if (typeof skillsRequired === 'string' && skillsRequired.trim() !== '') {
-      parsedSkills = skillsRequired
+    } else if (typeof body.skillsRequired === 'string' && body.skillsRequired.trim() !== '') {
+      parsedSkills = body.skillsRequired
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean)
         .slice(0, 15);
     }
 
-    const safeJobType = VALID_JOB_TYPES.includes(jobType) ? jobType : 'Full-Time';
-    const safeWorkMode = VALID_WORK_MODES.includes(workMode) ? workMode : 'On-Site';
-    const safeCategory = VALID_CATEGORIES.includes(category) ? category : 'Technology';
+    const safeJobType = VALID_JOB_TYPES.includes(body.jobType) ? body.jobType : 'Full-Time';
+    const safeEventType = isEvent
+      ? VALID_EVENT_TYPES.includes(body.eventType)
+        ? body.eventType
+        : 'Meetup'
+      : '';
+    const safeWorkMode = VALID_WORK_MODES.includes(body.workMode)
+      ? body.workMode
+      : isEvent
+      ? 'In-Person'
+      : 'On-Site';
+    const safeCategory = VALID_CATEGORIES.includes(body.category)
+      ? body.category
+      : 'Technology';
 
     const now = new Date();
-    const jobDoc = {
+    const doc = {
+      postType,
       authorId: new mongoose.Types.ObjectId(String(req.user._id)),
-      authorName: userProfile?.user?.name || req.user.name || 'Verified Mentor',
+      authorName: userProfile?.user?.name || req.user.name || 'Community Member',
       profileImage: userProfile?.profileImage || 'default-avatar.png',
-      designation: userProfile?.designation || 'Verified Mentor',
+      designation:
+        userProfile?.designation || (isMentor ? 'Verified Mentor' : 'Community Member'),
       company: userProfile?.companyName || cleanCompany,
       jobTitle: cleanTitle,
       companyName: cleanCompany,
       jobType: safeJobType,
+      eventType: safeEventType,
+      eventDate: isEvent ? cleanEventDate : '',
+      eventTime: isEvent ? cleanEventTime : '',
+      eventBannerUrl: cleanEventBannerUrl,
       workMode: safeWorkMode,
       location: cleanLocation,
-      stipendOrSalary: cleanSalary,
+      stipendOrSalary: cleanSalaryOrFee || (isEvent ? 'Free' : ''),
       experienceRequired: cleanExperience,
       skillsRequired: parsedSkills,
       applyLink: linkCheck.cleanUrl,
@@ -252,93 +377,121 @@ exports.createIdea = async (req, res) => {
       updatedAt: now,
     };
 
-    const insertResult = await Idea.collection.insertOne(jobDoc);
-    const savedJob = { ...jobDoc, _id: insertResult.insertedId };
+    const insertResult = await Idea.collection.insertOne(doc);
+    const savedDoc = { ...doc, _id: insertResult.insertedId };
 
-    res.status(201).json({ success: true, data: savedJob });
+    res.status(201).json({ success: true, data: savedDoc });
   } catch (error) {
-    console.error('Create Job Post Error:', error);
-    res.status(500).json({ success: false, error: 'Server Error while posting job.' });
+    console.error('Create Post Error:', error);
+    res.status(500).json({ success: false, error: 'Server Error while publishing.' });
   }
 };
 
-// @desc    Update / Edit an Existing Job Post (Author Expert Only)
+// @desc    Update / Edit an Existing Job or Event Post (Author Only)
 // @route   PUT /api/v1/ideas/:id
 exports.updateIdea = async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(400).json({ success: false, error: 'Invalid job post ID.' });
+      return res.status(400).json({ success: false, error: 'Invalid post ID.' });
     }
 
-    const existingJob = await Idea.collection.findOne({
+    const existing = await Idea.collection.findOne({
       _id: new mongoose.Types.ObjectId(String(req.params.id)),
     });
 
-    if (!existingJob) {
-      return res.status(404).json({ success: false, error: 'Job post not found.' });
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Post not found.' });
     }
 
-    if (String(existingJob.authorId) !== String(req.user._id)) {
+    if (String(existing.authorId) !== String(req.user._id)) {
       return res.status(403).json({
         success: false,
-        error: 'Not authorized to edit this job post.',
+        error: 'Not authorized to edit this post.',
       });
     }
 
-    let {
-      jobTitle,
-      companyName,
-      jobType,
-      workMode,
-      location,
-      stipendOrSalary,
-      experienceRequired,
-      skillsRequired,
-      applyLink,
-      category,
-      message,
-    } = req.body;
+    // Preserve original postType so an event cannot be converted into a job by a non-mentor
+    const postType = existing.postType === 'event' ? 'event' : 'job';
+    const isEvent = postType === 'event';
 
-    const cleanTitle = typeof jobTitle === 'string' ? jobTitle.trim().slice(0, 140) : '';
-    const cleanCompany = typeof companyName === 'string' ? companyName.trim().slice(0, 120) : '';
-    const cleanSalary =
-      typeof stipendOrSalary === 'string' ? stipendOrSalary.trim().slice(0, 100) : '';
+    if (!isEvent) {
+      const userProfile = await Profile.findOne({ user: req.user._id }).select(
+        'role mentorApplicationStatus'
+      );
+      if (!isVerifiedMentorProfile(userProfile)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Only verified mentors can edit job openings.',
+        });
+      }
+    }
+
+    const body = req.body || {};
+
+    const cleanTitle =
+      typeof body.jobTitle === 'string' ? body.jobTitle.trim().slice(0, 140) : '';
+    const cleanCompany =
+      typeof body.companyName === 'string' ? body.companyName.trim().slice(0, 120) : '';
+    const cleanSalaryOrFee =
+      typeof body.stipendOrSalary === 'string'
+        ? body.stipendOrSalary.trim().slice(0, 100)
+        : isEvent
+        ? 'Free'
+        : '';
     const cleanLocation =
-      typeof location === 'string' && location.trim() ? location.trim().slice(0, 120) : 'India';
+      typeof body.location === 'string' && body.location.trim()
+        ? body.location.trim().slice(0, 140)
+        : 'India';
     const cleanExperience =
-      typeof experienceRequired === 'string' && experienceRequired.trim()
-        ? experienceRequired.trim().slice(0, 100)
+      typeof body.experienceRequired === 'string' && body.experienceRequired.trim()
+        ? body.experienceRequired.trim().slice(0, 100)
+        : isEvent
+        ? 'Open to All'
         : 'Fresher / Open';
-    const cleanMessage = typeof message === 'string' ? message.trim() : '';
+    const cleanMessage = typeof body.message === 'string' ? body.message.trim() : '';
 
-    if (!cleanTitle || !cleanCompany || !cleanSalary || !cleanMessage) {
+    const cleanEventDate =
+      typeof body.eventDate === 'string' ? body.eventDate.trim().slice(0, 60) : '';
+    const cleanEventTime =
+      typeof body.eventTime === 'string' ? body.eventTime.trim().slice(0, 60) : '';
+    const cleanEventBannerUrl =
+      isEvent && body.eventBannerUrl !== undefined
+        ? sanitizeHttpsImage(body.eventBannerUrl)
+        : existing.eventBannerUrl || '';
+
+    if (!cleanTitle || !cleanCompany || !cleanMessage || (!isEvent && !cleanSalaryOrFee)) {
       return res.status(400).json({
         success: false,
-        error: 'Job Role, Company Name, Salary/Stipend, and Description are required.',
+        error: isEvent
+          ? 'Event Title, Host Name, Date, and Description are required.'
+          : 'Job Role, Company Name, Salary/Stipend, and Description are required.',
       });
+    }
+    if (isEvent && !cleanEventDate) {
+      return res.status(400).json({ success: false, error: 'Event Date is required.' });
     }
 
     const wordCount = countWords(cleanMessage);
     if (wordCount > 2000 || cleanMessage.length > 15000) {
       return res.status(400).json({
         success: false,
-        error: `Job description exceeds the 2000-word limit (Currently ${wordCount} words).`,
+        error: `Description exceeds the 2000-word limit (Currently ${wordCount} words).`,
       });
     }
 
-    const linkCheck = validateJobApplicationLink(applyLink);
+    const linkCheck = validateExternalLink(body.applyLink, isEvent);
     if (!linkCheck.isValid) {
       return res.status(400).json({ success: false, error: linkCheck.error });
     }
 
     let parsedSkills = [];
-    if (Array.isArray(skillsRequired)) {
-      parsedSkills = skillsRequired
+    if (Array.isArray(body.skillsRequired)) {
+      parsedSkills = body.skillsRequired
         .map((s) => String(s).trim())
         .filter(Boolean)
         .slice(0, 15);
-    } else if (typeof skillsRequired === 'string' && skillsRequired.trim() !== '') {
-      parsedSkills = skillsRequired
+    } else if (typeof body.skillsRequired === 'string' && body.skillsRequired.trim() !== '') {
+      parsedSkills = body.skillsRequired
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean)
@@ -346,19 +499,32 @@ exports.updateIdea = async (req, res) => {
     }
 
     const updateFields = {
+      postType,
       jobTitle: cleanTitle,
       companyName: cleanCompany,
-      jobType: VALID_JOB_TYPES.includes(jobType) ? jobType : existingJob.jobType || 'Full-Time',
-      workMode: VALID_WORK_MODES.includes(workMode) ? workMode : existingJob.workMode || 'On-Site',
+      jobType: VALID_JOB_TYPES.includes(body.jobType)
+        ? body.jobType
+        : existing.jobType || 'Full-Time',
+      eventType: isEvent
+        ? VALID_EVENT_TYPES.includes(body.eventType)
+          ? body.eventType
+          : existing.eventType || 'Meetup'
+        : '',
+      eventDate: isEvent ? cleanEventDate : '',
+      eventTime: isEvent ? cleanEventTime : '',
+      eventBannerUrl: cleanEventBannerUrl,
+      workMode: VALID_WORK_MODES.includes(body.workMode)
+        ? body.workMode
+        : existing.workMode || (isEvent ? 'In-Person' : 'On-Site'),
       location: cleanLocation,
-      stipendOrSalary: cleanSalary,
+      stipendOrSalary: cleanSalaryOrFee || (isEvent ? 'Free' : ''),
       experienceRequired: cleanExperience,
       skillsRequired: parsedSkills,
       applyLink: linkCheck.cleanUrl,
       isLinkVerified: true,
-      category: VALID_CATEGORIES.includes(category)
-        ? category
-        : existingJob.category || 'Technology',
+      category: VALID_CATEGORIES.includes(body.category)
+        ? body.category
+        : existing.category || 'Technology',
       message: cleanMessage,
       updatedAt: new Date(),
     };
@@ -368,19 +534,28 @@ exports.updateIdea = async (req, res) => {
       { $set: updateFields }
     );
 
+    // Cleanup old Cloudinary poster if replaced or removed
+    if (isEvent && existing.eventBannerUrl) {
+      const oldPub = extractCloudinaryPublicId(existing.eventBannerUrl);
+      const newPub = extractCloudinaryPublicId(cleanEventBannerUrl);
+      if (oldPub && oldPub !== newPub) {
+        await destroyCloudinaryAsset(oldPub);
+      }
+    }
+
     const updatedDoc = await Idea.collection.findOne({
       _id: new mongoose.Types.ObjectId(String(req.params.id)),
     });
 
     res.status(200).json({ success: true, data: updatedDoc });
   } catch (error) {
-    console.error('Update Job Post Error:', error);
-    res.status(500).json({ success: false, error: 'Server Error while updating job.' });
+    console.error('Update Post Error:', error);
+    res.status(500).json({ success: false, error: 'Server Error while updating post.' });
   }
 };
 
-// @desc    Get Jobs Feed (with infinite scroll & filters)
-// @route   GET /api/v1/ideas
+// @desc    Get Jobs or Events Feed (with infinite scroll & filters)
+// @route   GET /api/v1/ideas?postType=job|event|all
 exports.getFeed = async (req, res) => {
   try {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
@@ -388,15 +563,41 @@ exports.getFeed = async (req, res) => {
     const startIndex = (page - 1) * limit;
 
     const query = {};
+    const requestedType =
+      typeof req.query.postType === 'string' ? req.query.postType.trim().toLowerCase() : '';
+
+    if (requestedType === 'event') {
+      query.postType = 'event';
+    } else if (requestedType === 'job') {
+      query.$or = [{ postType: 'job' }, { postType: { $exists: false } }];
+    }
+
     const filterVal = typeof req.query.category === 'string' ? req.query.category.trim() : '';
 
-    if (filterVal && filterVal !== 'All Ideas' && filterVal !== 'All Jobs') {
-      if (VALID_JOB_TYPES.includes(filterVal)) {
-        query.jobType = filterVal;
-      } else if (VALID_WORK_MODES.includes(filterVal)) {
-        query.workMode = filterVal;
+    if (
+      filterVal &&
+      filterVal !== 'All Ideas' &&
+      filterVal !== 'All Jobs' &&
+      filterVal !== 'All Events'
+    ) {
+      if (requestedType === 'event') {
+        if (VALID_EVENT_TYPES.includes(filterVal)) {
+          query.eventType = filterVal;
+        } else if (['In-Person', 'Online', 'Hybrid'].includes(filterVal)) {
+          query.workMode = filterVal;
+        } else if (filterVal === 'Free') {
+          query.stipendOrSalary = { $regex: /^free$/i };
+        } else {
+          query.category = filterVal;
+        }
       } else {
-        query.category = filterVal;
+        if (VALID_JOB_TYPES.includes(filterVal)) {
+          query.jobType = filterVal;
+        } else if (VALID_WORK_MODES.includes(filterVal)) {
+          query.workMode = filterVal;
+        } else {
+          query.category = filterVal;
+        }
       }
     }
 
@@ -414,12 +615,12 @@ exports.getFeed = async (req, res) => {
 
     res.status(200).json({ success: true, count: ideas.length, data: ideas });
   } catch (error) {
-    console.error('Get Jobs Feed Error:', error);
+    console.error('Get Feed Error:', error);
     res.status(500).json({ success: false, error: 'Server Error' });
   }
 };
 
-// @desc    Toggle Like / Interested on a Job Post
+// @desc    Toggle Like / Bookmark on a Job or Event Post
 // @route   PUT /api/v1/ideas/:id/like
 exports.toggleLike = async (req, res) => {
   try {
@@ -429,7 +630,7 @@ exports.toggleLike = async (req, res) => {
 
     const idea = await Idea.findById(req.params.id);
     if (!idea) {
-      return res.status(404).json({ success: false, error: 'Job post not found' });
+      return res.status(404).json({ success: false, error: 'Post not found' });
     }
 
     const userIdStr = req.user._id.toString();
@@ -454,8 +655,8 @@ exports.toggleLike = async (req, res) => {
   }
 };
 
-// @desc    Search Job Posts
-// @route   GET /api/v1/ideas/search?q=keyword
+// @desc    Search Job or Event Posts
+// @route   GET /api/v1/ideas/search?q=keyword&postType=job|event
 exports.searchIdeas = async (req, res) => {
   try {
     const rawTerm = typeof req.query.q === 'string' ? req.query.q.trim() : '';
@@ -465,34 +666,50 @@ exports.searchIdeas = async (req, res) => {
 
     const safeTerm = escapeRegex(rawTerm.slice(0, 80));
     const regex = new RegExp(safeTerm, 'i');
+    const requestedType =
+      typeof req.query.postType === 'string' ? req.query.postType.trim().toLowerCase() : '';
+
+    const searchClauses = [
+      { jobTitle: regex },
+      { companyName: regex },
+      { stipendOrSalary: regex },
+      { location: regex },
+      { jobType: regex },
+      { eventType: regex },
+      { eventDate: regex },
+      { workMode: regex },
+      { skillsRequired: regex },
+      { message: regex },
+      { authorName: regex },
+      { company: regex },
+    ];
+
+    const finalQuery =
+      requestedType === 'event'
+        ? { postType: 'event', $or: searchClauses }
+        : requestedType === 'job'
+        ? {
+            $and: [
+              { $or: [{ postType: 'job' }, { postType: { $exists: false } }] },
+              { $or: searchClauses },
+            ],
+          }
+        : { $or: searchClauses };
 
     const ideas = await Idea.collection
-      .find({
-        $or: [
-          { jobTitle: regex },
-          { companyName: regex },
-          { stipendOrSalary: regex },
-          { location: regex },
-          { jobType: regex },
-          { workMode: regex },
-          { skillsRequired: regex },
-          { message: regex },
-          { authorName: regex },
-          { company: regex },
-        ],
-      })
+      .find(finalQuery)
       .sort({ createdAt: -1 })
       .limit(25)
       .toArray();
 
     res.status(200).json({ success: true, count: ideas.length, data: ideas });
   } catch (error) {
-    console.error('Search Jobs Error:', error);
+    console.error('Search Error:', error);
     res.status(500).json({ success: false, error: 'Server Error' });
   }
 };
 
-// @desc    Delete a Job Post (Author Only)
+// @desc    Delete a Job or Event Post (Author Only + Poster Cleanup)
 // @route   DELETE /api/v1/ideas/:id
 exports.deleteIdea = async (req, res) => {
   try {
@@ -502,14 +719,19 @@ exports.deleteIdea = async (req, res) => {
 
     const idea = await Idea.findById(req.params.id);
     if (!idea) {
-      return res.status(404).json({ success: false, error: 'Job post not found' });
+      return res.status(404).json({ success: false, error: 'Post not found' });
     }
 
     if (idea.authorId.toString() !== req.user._id.toString()) {
       return res.status(403).json({
         success: false,
-        error: 'Not authorized to delete this job post',
+        error: 'Not authorized to delete this post',
       });
+    }
+
+    if (idea.eventBannerUrl) {
+      const pubId = extractCloudinaryPublicId(idea.eventBannerUrl);
+      if (pubId) await destroyCloudinaryAsset(pubId);
     }
 
     await idea.deleteOne();

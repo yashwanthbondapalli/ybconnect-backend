@@ -22,10 +22,10 @@ const ProfileSchema = new mongoose.Schema(
     user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, unique: true },
     phoneNumber: { type: String, trim: true },
 
-    // -- MASTER ROLE (Defaults to 'student' until Mentor Verification is approved) --
+    // -- MASTER ROLE (Stays 'student' until Mentor Verification & Activation complete) --
     role: { type: String, enum: ['expert', 'student'], default: 'student' },
 
-// 🚀 MENTOR TRUST, VERIFICATION & LIFETIME ACTIVATION GATE (NO RENEWAL)
+    // MENTOR TRUST, VERIFICATION & ONE-TIME LIFETIME ACTIVATION GATE (NO RENEWAL)
     mentorApplicationStatus: {
       type: String,
       enum: ['none', 'pending', 'interview_scheduled', 'approved_unpaid', 'approved', 'rejected'],
@@ -68,7 +68,7 @@ const ProfileSchema = new mongoose.Schema(
     // -- ABOUT (SHARED) --
     bio: { type: String, maxLength: 800 },
 
-    // -- EXPERT: UNIVERSAL LINKEDIN-GRADE PROFILE FIELDS (TIER A & B) --
+    // -- EXPERT: UNIVERSAL LINKEDIN-GRADE PROFILE FIELDS --
     whyBookMe: { type: String, maxLength: 800 },
     workType: { type: String, trim: true, maxLength: 60 },
     availabilityTag: { type: String, trim: true, maxLength: 60 },
@@ -83,7 +83,7 @@ const ProfileSchema = new mongoose.Schema(
     yearOfStudy: { type: String, trim: true },
     certifications: { type: String, maxLength: 2000 },
 
-    // -- LEARNER / STUDENT SPECIFIC (UNIVERSAL — TECH & NON-TECH) --
+    // -- LEARNER / STUDENT SPECIFIC --
     learnerStage: { type: String, trim: true, maxLength: 60 },
     learningGoals: { type: String, trim: true, maxLength: 400 },
     studentLookingFor: { type: String, maxLength: 800 },
@@ -114,7 +114,7 @@ const ProfileSchema = new mongoose.Schema(
 
     hourlyRate: { type: Number, default: 499, min: 0 },
 
-    // 🚀 5-TIER CONFIGURABLE PRICING WITH MINIMUM FLOORS
+    // 5-TIER CONFIGURABLE PRICING WITH MINIMUM FLOORS
     sessionPricing: {
       type: [
         {
@@ -163,7 +163,7 @@ const ProfileSchema = new mongoose.Schema(
       avgResponseTime: { type: String, default: 'Usually replies in 24 hours' },
     },
 
-    // 🚀 MULTI-SHIFT & PER-DAY SCHEDULING ENGINE
+    // MULTI-SHIFT & PER-DAY SCHEDULING ENGINE
     scheduleRules: {
       timezone: { type: String, default: 'Asia/Kolkata' },
       scheduleMode: {
@@ -190,9 +190,10 @@ const ProfileSchema = new mongoose.Schema(
       blackoutDates: [{ type: Date }],
     },
 
-    // -- MISC DETAILS & LINKS --
+    // -- MEDIA & LINKS --
     achievements: { type: String },
     profileImage: { type: String, default: 'default-avatar.png' },
+    coverImage: { type: String, default: '' },
     socialLinks: {
       linkedin: { type: String, trim: true, default: '' },
       website: { type: String, trim: true, default: '' },
@@ -200,7 +201,7 @@ const ProfileSchema = new mongoose.Schema(
       instagram: { type: String, trim: true, default: '' },
       xUrl: { type: String, trim: true, default: '' },
       github: { type: String, trim: true, default: '' },
-      leetcode: { type: String, trim: true, default: '' }, // Coding platform link (LeetCode / HackerRank / CodeChef)
+      leetcode: { type: String, trim: true, default: '' },
     },
 
     // -- INSTANT SOLVER --

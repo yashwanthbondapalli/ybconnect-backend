@@ -3,6 +3,7 @@ const express = require('express');
 const router = express.Router();
 
 const {
+  getEventPosterSignature,
   createIdea,
   updateIdea,
   getFeed,
@@ -14,6 +15,7 @@ const {
 const { protect } = require('../middlewares/authMiddleware');
 
 router.route('/search').get(protect, searchIdeas);
+router.route('/poster-signature').get(protect, getEventPosterSignature);
 
 router.route('/').post(protect, createIdea).get(protect, getFeed);
 

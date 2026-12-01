@@ -46,7 +46,6 @@ const DEFAULT_TIERS = [10, 20, 30, 40, 60].map((d) => ({
   isEnabled: true,
 }));
 
-// Never leak private bank details, personal phone numbers, verification records, or fee receipts on public views
 const PUBLIC_PROFILE_EXCLUSIONS =
   '-accountNumber -ifscCode -razorpayAccountId -phoneNumber -zoomCredentials -mentorApplication -mentorFeeStatus';
 
@@ -172,6 +171,35 @@ const normalizeSessionPricing = (rawPricing, fallbackRate) => {
   return normalized;
 };
 
+const buildCleanScheduleRules = (scheduleRules) => {
+  if (!scheduleRules) return undefined;
+  const parsedRules = safeJsonParse(scheduleRules, {});
+  const cleanDays = Array.isArray(parsedRules.days)
+    ? parsedRules.days
+        .map((d) => ({
+          dayOfWeek: Number(d.dayOfWeek),
+          timeWindows: Array.isArray(d.timeWindows)
+            ? d.timeWindows.filter((w) => w && w.start && w.end && w.start < w.end)
+            : [],
+        }))
+        .filter((d) => !isNaN(d.dayOfWeek) && d.timeWindows.length > 0)
+    : [];
+
+  return {
+    timezone: parsedRules.timezone || 'Asia/Kolkata',
+    scheduleMode: parsedRules.scheduleMode || 'uniform',
+    sessionDuration: Number(parsedRules.sessionDuration) || 30,
+    bufferDuration: Math.max(0, Number(parsedRules.bufferDuration) || 0),
+    noticePeriodHours:
+      parsedRules.noticePeriodHours !== undefined
+        ? Number(parsedRules.noticePeriodHours)
+        : 0.166,
+    days: cleanDays,
+    dateOverrides: Array.isArray(parsedRules.dateOverrides) ? parsedRules.dateOverrides : [],
+    blackoutDates: Array.isArray(parsedRules.blackoutDates) ? parsedRules.blackoutDates : [],
+  };
+};
+
 // @desc    Get current logged-in user's own profile (Auto-unlocks if fee === 0 + attaches owned orgs)
 // @route   GET /api/v1/profile/me
 exports.getCurrentUserProfile = async (req, res, next) => {
@@ -191,34 +219,37 @@ exports.getCurrentUserProfile = async (req, res, next) => {
       });
     }
 
-    // If admin set mentorVerificationFee to 0 in MongoDB, auto-unlock approved_unpaid mentors immediately
+    // If admin set mentorVerificationFee to 0 in MongoDB, auto-unlock approved_unpaid mentors & go live
     if (profile.mentorApplicationStatus === 'approved_unpaid') {
       const { mentorVerificationFee } = await PlatformConfig.getLiveConfig();
       if (mentorVerificationFee <= 0 || profile.mentorFeeStatus?.isPaid) {
+        const paidAt = profile.mentorFeeStatus?.paidAt || new Date();
         profile.mentorApplicationStatus = 'approved';
+        profile.role = 'expert';
         profile.mentorFeeStatus = {
           ...(profile.mentorFeeStatus?.toObject?.() || profile.mentorFeeStatus || {}),
           isPaid: true,
           amountPaid: profile.mentorFeeStatus?.amountPaid || 0,
-          paidAt: profile.mentorFeeStatus?.paidAt || new Date(),
+          paidAt,
           waivedByAdmin: true,
         };
         await Profile.updateOne(
           { _id: profile._id },
           {
             $set: {
+              role: 'expert',
               mentorApplicationStatus: 'approved',
               'mentorFeeStatus.isPaid': true,
               'mentorFeeStatus.waivedByAdmin': true,
-              'mentorFeeStatus.paidAt': profile.mentorFeeStatus.paidAt,
+              'mentorFeeStatus.paidAt': paidAt,
             },
           }
         );
       }
     }
 
-    // Automatically mark any Expert online when they open the app
-    if (profile.role === 'expert') {
+    // Automatically mark any approved Expert online when they open the app
+    if (profile.role === 'expert' && profile.mentorApplicationStatus === 'approved') {
       const now = new Date();
       profile.isLive = true;
       profile.liveConnectionStatus = 'available';
@@ -249,44 +280,39 @@ exports.getCurrentUserProfile = async (req, res, next) => {
   }
 };
 
-// @desc    Submit Mentor Verification & Interview Request
+// @desc    Submit Full Mentor Profile for Approval ("Request Approval" Button)
 // @route   POST /api/v1/profile/mentor-application
 exports.submitMentorApplication = async (req, res, next) => {
   try {
-    const {
-      fullName,
-      phoneNumber,
-      designation,
-      companyName,
-      category,
-      yearsOfExperience,
-      linkedinUrl,
-      portfolioUrl,
-      proofLinks,
-      preferredInterviewTime,
-      whyMentor,
-    } = req.body;
+    const body = req.body || {};
+    const rawName = body.fullName || body.name;
+    const rawPhone = body.phoneNumber;
+    const rawDesignation = body.designation;
+    const rawCompany = body.companyName;
+    const rawCategory = body.category;
+    const rawYears = body.yearsOfExperience;
+    const rawLinkedin = body.linkedinUrl || body.socialLinks?.linkedin;
+    const rawPortfolio = body.portfolioUrl || body.socialLinks?.website || '';
+    const rawPitch = body.whyMentor || body.whyBookMe || body.bio;
 
     if (
-      typeof fullName !== 'string' ||
-      !fullName.trim() ||
-      typeof phoneNumber !== 'string' ||
-      !phoneNumber.trim() ||
-      typeof designation !== 'string' ||
-      !designation.trim() ||
-      typeof companyName !== 'string' ||
-      !companyName.trim() ||
-      typeof category !== 'string' ||
-      !category.trim() ||
-      typeof linkedinUrl !== 'string' ||
-      !linkedinUrl.trim() ||
-      typeof whyMentor !== 'string' ||
-      !whyMentor.trim()
+      typeof rawName !== 'string' ||
+      !rawName.trim() ||
+      typeof rawPhone !== 'string' ||
+      rawPhone.trim().length < 10 ||
+      typeof rawDesignation !== 'string' ||
+      !rawDesignation.trim() ||
+      typeof rawCategory !== 'string' ||
+      !rawCategory.trim() ||
+      typeof rawLinkedin !== 'string' ||
+      !rawLinkedin.trim() ||
+      typeof rawPitch !== 'string' ||
+      !rawPitch.trim()
     ) {
       return res.status(400).json({
         success: false,
         error:
-          'Please fill in all required verification fields (Name, Phone, Role, Company, Domain, LinkedIn URL, and Mentorship Pitch).',
+          'Please fill in Name, 10-digit Phone, Domain, Role/Title, LinkedIn URL, and About/Mentorship details before requesting approval.',
       });
     }
 
@@ -295,18 +321,18 @@ exports.submitMentorApplication = async (req, res, next) => {
     if (existingProfile?.mentorApplicationStatus === 'approved') {
       return res.status(400).json({
         success: false,
-        error: 'Your mentor profile is already verified and unlocked!',
+        error: 'Your Mentor profile is already approved and live!',
       });
     }
 
     if (existingProfile?.mentorApplicationStatus === 'approved_unpaid') {
       return res.status(400).json({
         success: false,
-        error: 'Your mentor application is already approved! Please complete one-time activation to unlock.',
+        error: 'Your Mentor profile is already approved! Complete activation to go live.',
       });
     }
 
-    const cleanName = fullName.trim().slice(0, 80);
+    const cleanName = rawName.trim().slice(0, 80);
     const currentUser = await User.findById(req.user.id);
     if (currentUser && (currentUser.name !== cleanName || !currentUser.slug)) {
       const newSlug = await generateUniqueSlug(cleanName);
@@ -316,58 +342,140 @@ exports.submitMentorApplication = async (req, res, next) => {
       });
     }
 
+    // Validate & normalize full mentor pricing & schedule so everything is ready the moment they activate
+    let validatedPricing = existingProfile?.sessionPricing || DEFAULT_TIERS;
+    let derivedBaseRate = Number(body.hourlyRate) || existingProfile?.hourlyRate || 499;
+    if (body.sessionPricing !== undefined) {
+      const parsedPricing = safeJsonParse(body.sessionPricing, []);
+      validatedPricing = normalizeSessionPricing(parsedPricing, body.hourlyRate);
+      const thirtyMinTier = validatedPricing.find((t) => t.duration === 30 && t.isEnabled);
+      const lowestEnabledTier = validatedPricing
+        .filter((t) => t.isEnabled)
+        .sort((a, b) => a.price - b.price)[0];
+      derivedBaseRate = thirtyMinTier
+        ? thirtyMinTier.price
+        : lowestEnabledTier
+        ? lowestEnabledTier.price
+        : 499;
+    }
+
+    const cleanCompany = sanitizeString(rawCompany, 100) || 'Independent';
     const applicationPayload = {
       fullName: cleanName,
-      phoneNumber: phoneNumber.trim().slice(0, 15),
-      designation: designation.trim().slice(0, 100),
-      companyName: companyName.trim().slice(0, 100),
-      category: category.trim().slice(0, 80),
-      yearsOfExperience: Math.max(0, Math.min(60, Number(yearsOfExperience) || 0)),
-      linkedinUrl: linkedinUrl.trim().slice(0, 300),
-      portfolioUrl:
-        typeof portfolioUrl === 'string' ? portfolioUrl.trim().slice(0, 300) : '',
+      phoneNumber: rawPhone.trim().slice(0, 15),
+      designation: sanitizeString(rawDesignation, 100),
+      companyName: cleanCompany,
+      category: sanitizeString(rawCategory, 80),
+      yearsOfExperience: Math.max(0, Math.min(60, Number(rawYears) || 0)),
+      linkedinUrl: sanitizeString(rawLinkedin, 300),
+      portfolioUrl: sanitizeString(rawPortfolio, 300),
       preferredInterviewTime:
-        typeof preferredInterviewTime === 'string' && preferredInterviewTime.trim()
-          ? preferredInterviewTime.trim().slice(0, 120)
-          : 'Flexible (IST)',
-      whyMentor: whyMentor.trim().slice(0, 1000),
+        sanitizeString(body.preferredInterviewTime, 120) || 'Flexible (IST)',
+      whyMentor: sanitizeString(rawPitch, 1000),
       submittedAt: new Date(),
     };
 
+    // Save ALL submitted Mentor profile fields onto Profile while keeping role: 'student' until approved + paid
     const setPayload = {
-      phoneNumber: applicationPayload.phoneNumber,
-      designation: applicationPayload.designation,
-      companyName: applicationPayload.companyName,
-      category: applicationPayload.category,
-      yearsOfExperience: applicationPayload.yearsOfExperience,
-      'socialLinks.linkedin': applicationPayload.linkedinUrl,
+      role: 'student',
       mentorApplicationStatus: 'pending',
       mentorApplication: applicationPayload,
+      phoneNumber: applicationPayload.phoneNumber,
+      designation: applicationPayload.designation,
+      companyName: cleanCompany,
+      category: applicationPayload.category,
+      yearsOfExperience: applicationPayload.yearsOfExperience,
+      hourlyRate: derivedBaseRate,
+      sessionPricing: validatedPricing,
+      'zoomCredentials.isConnected': true,
     };
 
-    if (applicationPayload.portfolioUrl) {
-      setPayload['socialLinks.website'] = applicationPayload.portfolioUrl;
+    if (body.shortDescription !== undefined) {
+      setPayload.shortDescription = sanitizeString(body.shortDescription, 150);
     }
-    if (proofLinks && typeof proofLinks === 'object') {
-      if (typeof proofLinks.youtube === 'string' && proofLinks.youtube.trim()) {
-        setPayload['socialLinks.youtube'] = proofLinks.youtube.trim().slice(0, 300);
-      }
-      if (typeof proofLinks.instagram === 'string' && proofLinks.instagram.trim()) {
-        setPayload['socialLinks.instagram'] = proofLinks.instagram.trim().slice(0, 300);
-      }
-      if (typeof proofLinks.xUrl === 'string' && proofLinks.xUrl.trim()) {
-        setPayload['socialLinks.xUrl'] = proofLinks.xUrl.trim().slice(0, 300);
-      }
+    if (body.city !== undefined) setPayload.city = sanitizeString(body.city, 80);
+    if (body.bio !== undefined) setPayload.bio = sanitizeString(body.bio, 800);
+    if (body.whyBookMe !== undefined) {
+      setPayload.whyBookMe = sanitizeString(body.whyBookMe, 800);
     }
+    if (body.workType !== undefined) setPayload.workType = sanitizeString(body.workType, 60);
+    if (body.availabilityTag !== undefined) {
+      setPayload.availabilityTag = sanitizeString(body.availabilityTag, 60);
+    }
+    if (body.sessionPrepNote !== undefined) {
+      setPayload.sessionPrepNote = sanitizeString(body.sessionPrepNote, 400);
+    }
+    if (body.university !== undefined) {
+      setPayload.university = sanitizeString(body.university, 140);
+    }
+    if (body.major !== undefined) setPayload.major = sanitizeString(body.major, 120);
+    if (body.certifications !== undefined) {
+      setPayload.certifications = sanitizeString(body.certifications, 2000);
+    }
+    if (body.achievements !== undefined) {
+      setPayload.achievements = sanitizeString(body.achievements, 1500);
+    }
+    if (body.skills !== undefined) setPayload.skills = sanitizeStringArray(body.skills, 25, 50);
+    if (body.languages !== undefined) {
+      setPayload.languages = sanitizeStringArray(body.languages, 15, 40);
+    }
+    if (body.industries !== undefined) {
+      setPayload.industries = sanitizeStringArray(body.industries, 20, 50);
+    }
+    if (body.targetAudience !== undefined) {
+      setPayload.targetAudience = sanitizeStringArray(body.targetAudience, 10, 50);
+    }
+    if (body.helpTopics !== undefined) {
+      setPayload.helpTopics = sanitizeStringArray(body.helpTopics, 8, 80);
+    }
+    if (body.availability && typeof body.availability === 'object') {
+      setPayload.availability = body.availability;
+    }
+    if (body.scheduleRules) {
+      setPayload.scheduleRules = buildCleanScheduleRules(body.scheduleRules);
+    }
+
+    if (
+      typeof body.profileImage === 'string' &&
+      (body.profileImage === 'default-avatar.png' ||
+        body.profileImage.startsWith('https://'))
+    ) {
+      setPayload.profileImage = body.profileImage.trim();
+    }
+    if (typeof body.coverImage === 'string') {
+      setPayload.coverImage = body.coverImage.startsWith('https://')
+        ? body.coverImage.trim().slice(0, 500)
+        : '';
+    }
+
+    const incomingLinks = body.socialLinks || {};
+    const proofLinks = body.proofLinks || {};
+    const existingLinks = existingProfile?.socialLinks || {};
+    setPayload.socialLinks = {
+      linkedin: applicationPayload.linkedinUrl,
+      website: sanitizeString(
+        incomingLinks.website ?? applicationPayload.portfolioUrl ?? existingLinks.website ?? '',
+        300
+      ),
+      youtube: sanitizeString(
+        incomingLinks.youtube ?? proofLinks.youtube ?? existingLinks.youtube ?? '',
+        300
+      ),
+      instagram: sanitizeString(
+        incomingLinks.instagram ?? proofLinks.instagram ?? existingLinks.instagram ?? '',
+        300
+      ),
+      xUrl: sanitizeString(
+        incomingLinks.xUrl ?? proofLinks.xUrl ?? existingLinks.xUrl ?? '',
+        300
+      ),
+      github: existingLinks.github || '',
+      leetcode: existingLinks.leetcode || '',
+    };
 
     const updatedProfile = await Profile.findOneAndUpdate(
       { user: req.user.id },
-      {
-        $set: setPayload,
-        $setOnInsert: {
-          role: 'student',
-        },
-      },
+      { $set: setPayload },
       { new: true, upsert: true, setDefaultsOnInsert: true }
     ).populate('user', 'name email slug phoneNumber');
 
@@ -376,15 +484,16 @@ exports.submitMentorApplication = async (req, res, next) => {
         process.env.ADMIN_EMAIL || process.env.EMAIL_USER || 'ybconnect10@gmail.com';
 
       await Promise.all([
-        sendEmail({
-          email: currentUser.email,
-          subject: '🛡️ YB Connect Mentor Application Received - Next Step: 1:1 Interview',
-          message: `Hi ${cleanName},\n\nThank you for applying to become a Verified Mentor on YB Connect!\n\nWe have received your application:\n- Role: ${applicationPayload.designation} at ${applicationPayload.companyName}\n- Domain: ${applicationPayload.category} (${applicationPayload.yearsOfExperience} yrs exp)\n- Preferred Interview Window: ${applicationPayload.preferredInterviewTime}\n\nNext Step:\nOur verification team will review your LinkedIn and credentials and reach out to you on ${applicationPayload.phoneNumber} / email to conduct a quick 10-minute verification interview.\n\nWarm regards,\nYB Connect Verification Team`,
-        }),
+        currentUser?.email &&
+          sendEmail({
+            email: currentUser.email,
+            subject: '🛡️ YB Connect Mentor Approval Request Received',
+            message: `Hi ${cleanName},\n\nWe received your complete Mentor profile for review!\n\n- Role: ${applicationPayload.designation} at ${cleanCompany}\n- Domain: ${applicationPayload.category} (${applicationPayload.yearsOfExperience} yrs exp)\n- City: ${updatedProfile.city || 'India'}\n\nOnce our team reviews and approves your details, you will get an instant notification in the app to activate and go live.\n\nWarm regards,\nYB Connect Verification Team`,
+          }),
         sendEmail({
           email: adminEmail,
-          subject: `🚀 New Mentor Verification Application: ${cleanName} (${applicationPayload.companyName})`,
-          message: `New Mentor Application Submitted!\n\n- User ID: ${req.user.id}\n- Name: ${cleanName}\n- Email: ${currentUser.email}\n- Phone: ${applicationPayload.phoneNumber}\n- Role: ${applicationPayload.designation} @ ${applicationPayload.companyName}\n- Domain: ${applicationPayload.category}\n- Experience: ${applicationPayload.yearsOfExperience} years\n- LinkedIn: ${applicationPayload.linkedinUrl}\n- Portfolio: ${applicationPayload.portfolioUrl || 'N/A'}\n- YouTube: ${proofLinks?.youtube || 'N/A'}\n- Instagram: ${proofLinks?.instagram || 'N/A'}\n- X / Twitter: ${proofLinks?.xUrl || 'N/A'}\n- Preferred Interview Window: ${applicationPayload.preferredInterviewTime}\n- Pitch: ${applicationPayload.whyMentor}`,
+          subject: `🚀 New Mentor Approval Request: ${cleanName} (${cleanCompany})`,
+          message: `New Full Mentor Profile Submitted for Approval!\n\n- User ID: ${req.user.id}\n- Name: ${cleanName}\n- Email: ${currentUser?.email || 'N/A'}\n- Phone: ${applicationPayload.phoneNumber}\n- Role: ${applicationPayload.designation} @ ${cleanCompany}\n- Domain: ${applicationPayload.category}\n- Experience: ${applicationPayload.yearsOfExperience} years\n- City: ${updatedProfile.city || 'N/A'}\n- Bio: ${updatedProfile.bio || 'N/A'}\n- Skills: ${(updatedProfile.skills || []).join(', ') || 'N/A'}\n- LinkedIn: ${applicationPayload.linkedinUrl}\n- Website: ${setPayload.socialLinks.website || 'N/A'}\n- YouTube: ${setPayload.socialLinks.youtube || 'N/A'}\n- Instagram: ${setPayload.socialLinks.instagram || 'N/A'}\n- Pitch: ${applicationPayload.whyMentor}`,
         }),
       ]);
     } catch (emailErr) {
@@ -393,8 +502,7 @@ exports.submitMentorApplication = async (req, res, next) => {
 
     return res.status(200).json({
       success: true,
-      message:
-        'Application submitted! Our team will verify your details and schedule your interview.',
+      message: 'Approval request submitted! We will review your profile shortly.',
       data: updatedProfile,
     });
   } catch (error) {
@@ -402,7 +510,7 @@ exports.submitMentorApplication = async (req, res, next) => {
   }
 };
 
-// @desc    Admin Review Endpoint (Checks live DB fee: if > 0 -> approved_unpaid; if 0 or waiveFee -> approved)
+// @desc    Admin Review Endpoint (If fee > 0 -> approved_unpaid; if 0 or waiveFee -> approved & role: 'expert')
 // @route   PUT /api/v1/profile/mentor-application/:userId/review
 exports.reviewMentorApplication = async (req, res, next) => {
   try {
@@ -411,7 +519,8 @@ exports.reviewMentorApplication = async (req, res, next) => {
       return res.status(400).json({ success: false, error: 'Invalid userId.' });
     }
 
-    const { status, adminNotes, interviewScheduledAt, interviewLink, waiveFee } = req.body;
+    const { status, adminNotes, interviewScheduledAt, interviewLink, waiveFee } =
+      req.body || {};
 
     if (
       !['pending', 'interview_scheduled', 'approved_unpaid', 'approved', 'rejected'].includes(
@@ -445,6 +554,7 @@ exports.reviewMentorApplication = async (req, res, next) => {
 
       if (isFreeOrAlreadyPaid) {
         finalStatus = 'approved';
+        updateFields.role = 'expert';
         updateFields['mentorFeeStatus.isPaid'] = true;
         updateFields['mentorFeeStatus.waivedByAdmin'] =
           Boolean(waiveFee) || mentorVerificationFee <= 0;
@@ -452,7 +562,6 @@ exports.reviewMentorApplication = async (req, res, next) => {
           updateFields['mentorFeeStatus.paidAt'] = new Date();
         }
       } else {
-        // Requires one-time lifetime activation payment in the app
         finalStatus = 'approved_unpaid';
       }
     }
@@ -485,19 +594,19 @@ exports.reviewMentorApplication = async (req, res, next) => {
         await Promise.all([
           sendPushNotification(
             userId,
-            '📅 Mentor Interview Scheduled!',
-            `Your YB Connect verification interview is scheduled${
+            '📅 Verification Call Scheduled!',
+            `Your quick verification call is scheduled${
               interviewScheduledAt ? ` for ${interviewScheduledAt}` : ''
-            }. Open Profile Setup for details!`
+            }. Open Edit Profile for details!`
           ),
           candidateEmail &&
             sendEmail({
               email: candidateEmail,
-              subject: '📅 Your YB Connect Mentor Verification Interview is Scheduled!',
-              message: `Hi ${candidateName},\n\nYour profile passed our initial screening! We have scheduled your 1:1 Mentor Verification Interview.\n\n- Time: ${
+              subject: '📅 Your YB Connect Mentor Verification Call is Scheduled!',
+              message: `Hi ${candidateName},\n\nWe scheduled a quick verification call for your Mentor profile.\n\n- Time: ${
                 interviewScheduledAt || 'As coordinated with our team'
               }\n${interviewLink ? `- Meeting Link: ${interviewLink}\n` : ''}${
-                adminNotes ? `- Note from Team: ${adminNotes}\n` : ''
+                adminNotes ? `- Note: ${adminNotes}\n` : ''
               }\nBest regards,\nYB Connect Team`,
             }),
         ]);
@@ -505,44 +614,44 @@ exports.reviewMentorApplication = async (req, res, next) => {
         await Promise.all([
           sendPushNotification(
             userId,
-            '🎉 Mentor Verification Approved!',
-            `You passed! Open Profile Setup to complete the one-time ₹${mentorVerificationFee} lifetime activation and unlock your Mentor Studio.`
+            '🎉 Mentor Profile Approved!',
+            `Open Edit Profile -> Mentor to complete the one-time ₹${mentorVerificationFee} activation and go live!`
           ),
           candidateEmail &&
             sendEmail({
               email: candidateEmail,
-              subject: '🎉 Approved! Activate Your Lifetime YB Connect Mentor Studio',
-              message: `Hi ${candidateName},\n\nCongratulations on passing our Mentor Verification!\n\nFinal Step: Open YB Connect -> Edit Profile -> Mentor tab and complete the one-time ₹${mentorVerificationFee} lifetime activation fee (no annual renewals ever). Your Mentor Studio will unlock immediately after payment.\n\nWarm regards,\nYB Connect Team`,
+              subject: '🎉 Approved! Complete One-Time Activation to Go Live on YB Connect',
+              message: `Hi ${candidateName},\n\nGreat news! Your Mentor profile has been approved.\n\nFinal Step: Open YB Connect -> Edit Profile -> Mentor and complete the one-time ₹${mentorVerificationFee} activation (no renewal fees ever). Your profile will go live immediately after payment!\n\nWarm regards,\nYB Connect Team`,
             }),
         ]);
       } else if (finalStatus === 'approved') {
         await Promise.all([
           sendPushNotification(
             userId,
-            '🎉 Mentor Studio Unlocked!',
-            'Congratulations! Your Verified Mentor Studio is now 100% unlocked for life. Publish your Mentor profile now!'
+            '🎉 You Are Live as a Verified Mentor!',
+            'Your Mentor profile is now approved and live on YB Connect!'
           ),
           candidateEmail &&
             sendEmail({
               email: candidateEmail,
-              subject: '🎉 Congratulations! Your YB Connect Mentor Studio is Now Unlocked',
-              message: `Hi ${candidateName},\n\nCongratulations on qualifying through our Mentor Verification!\n\nYour Verified Mentor Studio is now 100% UNLOCKED in the YB Connect app.\n\nWelcome to the YB Connect Verified Mentor network!\n\nWarm regards,\nYB Connect Team`,
+              subject: '🎉 Congratulations! Your YB Connect Mentor Profile Is Live',
+              message: `Hi ${candidateName},\n\nCongratulations! Your Mentor profile is now approved and live on YB Connect.\n\nWarm regards,\nYB Connect Team`,
             }),
         ]);
       } else if (finalStatus === 'rejected') {
         await Promise.all([
           sendPushNotification(
             userId,
-            'Update on Your Mentor Application',
-            'Please check Profile Setup for feedback on your mentor verification request.'
+            'Update on Your Mentor Request',
+            'Open Edit Profile -> Mentor to view feedback and update your details.'
           ),
           candidateEmail &&
             sendEmail({
               email: candidateEmail,
-              subject: 'Update on Your YB Connect Mentor Application',
-              message: `Hi ${candidateName},\n\nThank you for applying as a mentor on YB Connect.\n\nAt this stage, we are unable to approve your mentor profile.${
+              subject: 'Update on Your YB Connect Mentor Request',
+              message: `Hi ${candidateName},\n\nThank you for applying as a mentor on YB Connect.${
                 adminNotes ? `\n\nFeedback from our team: ${adminNotes}` : ''
-              }\n\nYou can update your details and re-apply from Profile Setup whenever you are ready.\n\nBest regards,\nYB Connect Team`,
+              }\n\nYou can edit your details and request approval again anytime.\n\nBest regards,\nYB Connect Team`,
             }),
         ]);
       }
@@ -560,7 +669,7 @@ exports.reviewMentorApplication = async (req, res, next) => {
   }
 };
 
-// @desc    Create One-Time Razorpay Order for Approved Mentor Lifetime Unlock (Auto-unlocks if fee === 0)
+// @desc    Create One-Time Razorpay Order for Approved Mentor Lifetime Unlock (Auto-publishes if fee === 0)
 // @route   POST /api/v1/profile/mentor-activation/create-order
 exports.createMentorActivationOrder = async (req, res, next) => {
   try {
@@ -584,14 +693,15 @@ exports.createMentorActivationOrder = async (req, res, next) => {
     if (profile.mentorApplicationStatus !== 'approved_unpaid') {
       return res.status(400).json({
         success: false,
-        error: 'Mentor application must be approved before activation.',
+        error: 'Mentor profile must be approved before activation.',
       });
     }
 
     const { mentorVerificationFee, currency } = await PlatformConfig.getLiveConfig();
 
-    // If fee was set to 0 in MongoDB, unlock immediately with no payment!
+    // If fee was set to 0 in MongoDB, unlock & publish as 'expert' immediately!
     if (mentorVerificationFee <= 0) {
+      profile.role = 'expert';
       profile.mentorApplicationStatus = 'approved';
       profile.mentorFeeStatus = {
         isPaid: true,
@@ -607,7 +717,7 @@ exports.createMentorActivationOrder = async (req, res, next) => {
       return res.status(200).json({
         success: true,
         freeUnlocked: true,
-        message: 'Mentor Studio unlocked for free!',
+        message: 'Mentor profile unlocked and live for free!',
         data: profile,
       });
     }
@@ -645,11 +755,11 @@ exports.createMentorActivationOrder = async (req, res, next) => {
   }
 };
 
-// @desc    Verify One-Time Razorpay Payment & Unlock Mentor Studio for Life
+// @desc    Verify One-Time Razorpay Payment & Publish Mentor Profile Live for Life
 // @route   POST /api/v1/profile/mentor-activation/verify
 exports.verifyMentorActivationPayment = async (req, res, next) => {
   try {
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
 
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
       return res.status(400).json({
@@ -669,12 +779,11 @@ exports.verifyMentorActivationPayment = async (req, res, next) => {
     if (profile.mentorApplicationStatus === 'approved') {
       return res.status(200).json({
         success: true,
-        message: 'Mentor Studio is already unlocked.',
+        message: 'Mentor profile is already unlocked and live.',
         data: profile,
       });
     }
 
-    // Anti-replay check: ensure orderId matches the activation order generated for this user
     if (
       !profile.mentorFeeStatus?.pendingOrderId ||
       profile.mentorFeeStatus.pendingOrderId !== String(razorpay_order_id)
@@ -706,6 +815,7 @@ exports.verifyMentorActivationPayment = async (req, res, next) => {
       { _id: profile._id },
       {
         $set: {
+          role: 'expert',
           mentorApplicationStatus: 'approved',
           'mentorFeeStatus.isPaid': true,
           'mentorFeeStatus.amountPaid': mentorVerificationFee,
@@ -723,8 +833,8 @@ exports.verifyMentorActivationPayment = async (req, res, next) => {
       if (updatedProfile.user?.email) {
         await sendEmail({
           email: updatedProfile.user.email,
-          subject: '🎉 Mentor Studio Activated for Life — YB Connect',
-          message: `Hi ${updatedProfile.user.name},\n\nYour one-time verification activation payment (₹${mentorVerificationFee}) was received (Payment ID: ${razorpay_payment_id}).\n\nYour Verified Mentor Studio is now unlocked for life with zero renewal fees. Complete your profile and go live!\n\nWarm regards,\nYB Connect Team`,
+          subject: '🎉 Your Verified Mentor Profile Is Now Live — YB Connect',
+          message: `Hi ${updatedProfile.user.name},\n\nYour one-time activation payment (₹${mentorVerificationFee}) was received (Payment ID: ${razorpay_payment_id}).\n\nYour Verified Mentor profile is now LIVE for life with zero renewal fees!\n\nWarm regards,\nYB Connect Team`,
         });
       }
     } catch (emailErr) {
@@ -735,7 +845,7 @@ exports.verifyMentorActivationPayment = async (req, res, next) => {
 
     return res.status(200).json({
       success: true,
-      message: 'Payment verified! Your Mentor Studio is now unlocked for life.',
+      message: 'Payment verified! Your Verified Mentor profile is now live.',
       data: {
         ...updatedProfile.toJSON(),
         ownedOrganizations,
@@ -746,7 +856,7 @@ exports.verifyMentorActivationPayment = async (req, res, next) => {
   }
 };
 
-// @desc    Create or Update Profile (Universal Tier A + Tier B + Cloudinary Cleanup)
+// @desc    Create or Update Profile (Student Profile, Approved Mentor Edits & Draft Services/Portfolio)
 // @route   POST /api/v1/profile/me
 exports.upsertProfile = async (req, res, next) => {
   try {
@@ -794,8 +904,9 @@ exports.upsertProfile = async (req, res, next) => {
       achievements,
       hourlyRate,
       profileImage,
+      coverImage,
       socialLinks,
-    } = req.body;
+    } = req.body || {};
 
     if (typeof name === 'string' && name.trim() !== '') {
       const cleanName = name.trim().slice(0, 80);
@@ -812,25 +923,17 @@ exports.upsertProfile = async (req, res, next) => {
 
     const existingProfile = await Profile.findOne({ user: req.user.id });
 
-    // Security Gate: Only allow publishing as 'expert' if mentorApplicationStatus === 'approved'
+    // Only approved + paid mentors can hold public role 'expert'; unapproved users stay 'student'
+    // while still able to save Services/Experience/Portfolio drafts before requesting approval.
+    const isApprovedMentor = existingProfile?.mentorApplicationStatus === 'approved';
     const requestedRole = role || existingProfile?.role || 'student';
-    if (requestedRole === 'expert' && existingProfile?.mentorApplicationStatus !== 'approved') {
-      return res.status(403).json({
-        success: false,
-        error:
-          existingProfile?.mentorApplicationStatus === 'approved_unpaid'
-            ? 'Please complete the one-time activation payment to unlock your Mentor Studio.'
-            : 'Mentor Verification Required: Please submit your mentor verification request and complete approval before publishing a Mentor profile.',
-      });
-    }
-
     const effectiveRole =
-      existingProfile?.mentorApplicationStatus === 'approved' ? requestedRole : 'student';
+      isApprovedMentor && requestedRole === 'expert' ? 'expert' : 'student';
 
     let validatedPricing = existingProfile?.sessionPricing || DEFAULT_TIERS;
     let derivedBaseRate = Number(hourlyRate) || existingProfile?.hourlyRate || 499;
 
-    if (effectiveRole === 'expert') {
+    if (sessionPricing !== undefined) {
       const parsedPricing = safeJsonParse(sessionPricing, []);
       validatedPricing = normalizeSessionPricing(parsedPricing, hourlyRate);
 
@@ -861,6 +964,13 @@ exports.upsertProfile = async (req, res, next) => {
       profileImage: safeProfileImage,
       'zoomCredentials.isConnected': true,
     };
+
+    if (coverImage !== undefined) {
+      profileFields.coverImage =
+        typeof coverImage === 'string' && coverImage.startsWith('https://')
+          ? coverImage.trim().slice(0, 500)
+          : '';
+    }
 
     if (designation !== undefined) profileFields.designation = sanitizeString(designation, 100);
     if (companyName !== undefined) profileFields.companyName = sanitizeString(companyName, 100);
@@ -916,32 +1026,7 @@ exports.upsertProfile = async (req, res, next) => {
     }
 
     if (scheduleRules) {
-      const parsedRules = safeJsonParse(scheduleRules, {});
-
-      const cleanDays = Array.isArray(parsedRules.days)
-        ? parsedRules.days
-            .map((d) => ({
-              dayOfWeek: Number(d.dayOfWeek),
-              timeWindows: Array.isArray(d.timeWindows)
-                ? d.timeWindows.filter((w) => w && w.start && w.end && w.start < w.end)
-                : [],
-            }))
-            .filter((d) => !isNaN(d.dayOfWeek) && d.timeWindows.length > 0)
-        : [];
-
-      profileFields.scheduleRules = {
-        timezone: parsedRules.timezone || 'Asia/Kolkata',
-        scheduleMode: parsedRules.scheduleMode || 'uniform',
-        sessionDuration: Number(parsedRules.sessionDuration) || 30,
-        bufferDuration: Math.max(0, Number(parsedRules.bufferDuration) || 0),
-        noticePeriodHours:
-          parsedRules.noticePeriodHours !== undefined
-            ? Number(parsedRules.noticePeriodHours)
-            : 0.166,
-        days: cleanDays,
-        dateOverrides: Array.isArray(parsedRules.dateOverrides) ? parsedRules.dateOverrides : [],
-        blackoutDates: Array.isArray(parsedRules.blackoutDates) ? parsedRules.blackoutDates : [],
-      };
+      profileFields.scheduleRules = buildCleanScheduleRules(scheduleRules);
     }
 
     if (skills !== undefined) profileFields.skills = sanitizeStringArray(skills, 25, 50);
@@ -1038,6 +1123,14 @@ exports.upsertProfile = async (req, res, next) => {
       const newAvatarPubId = extractCloudinaryPublicId(safeProfileImage);
       if (oldAvatarPubId && oldAvatarPubId !== newAvatarPubId) {
         await destroyCloudinaryAsset(oldAvatarPubId);
+      }
+    }
+
+    if (profileFields.coverImage !== undefined && existingProfile?.coverImage) {
+      const oldCoverPubId = extractCloudinaryPublicId(existingProfile.coverImage);
+      const newCoverPubId = extractCloudinaryPublicId(profileFields.coverImage);
+      if (oldCoverPubId && oldCoverPubId !== newCoverPubId) {
+        await destroyCloudinaryAsset(oldCoverPubId);
       }
     }
 
@@ -1222,7 +1315,7 @@ exports.toggleLiveStatus = async (req, res) => {
   }
 };
 
-// @desc    Get all Student Profiles for the Home Screen Talent Section (ReDoS-Safe & Capped)
+// @desc    Get all Student Profiles for the Home Screen Talent Section
 // @route   GET /api/v1/profile/talent
 exports.getStudentTalent = async (req, res) => {
   try {
@@ -1322,8 +1415,8 @@ exports.updateProfileImage = async (req, res) => {
   }
 };
 
-// @desc    Generate a secure, 1-hour Cloudinary signed upload signature
-// @route   GET /api/v1/profile/upload-signature?type=profile|portfolio&existingUrl=...
+// @desc    Generate a secure Cloudinary signed upload signature (Supports profile, cover & portfolio)
+// @route   GET /api/v1/profile/upload-signature?type=profile|cover|portfolio&existingUrl=...
 exports.getUploadSignature = async (req, res) => {
   try {
     const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
@@ -1337,7 +1430,9 @@ exports.getUploadSignature = async (req, res) => {
       });
     }
 
-    const uploadType = req.query.type === 'portfolio' ? 'portfolio' : 'profile';
+    const rawType = req.query.type;
+    const uploadType =
+      rawType === 'portfolio' ? 'portfolio' : rawType === 'cover' ? 'cover' : 'profile';
     const timestamp = Math.round(Date.now() / 1000);
 
     let publicId;
@@ -1354,6 +1449,9 @@ exports.getUploadSignature = async (req, res) => {
         publicId = `${userPrefix}${timestamp}_${Math.floor(Math.random() * 1000)}`;
         overwrite = 'false';
       }
+    } else if (uploadType === 'cover') {
+      publicId = `yb_profiles/cover_pic_${req.user.id}`;
+      overwrite = 'true';
     } else {
       publicId = `yb_profiles/profile_pic_${req.user.id}`;
       overwrite = 'true';
