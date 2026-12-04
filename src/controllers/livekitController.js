@@ -11,8 +11,8 @@ try {
   // Fallback to RFC-compliant JWT signing if SDK is ESM-only
 }
 
-const HEARTBEAT_TIMEOUT_MS = 65 * 1000;
-const HEARTBEAT_GRACE_CREDIT_MS = 20 * 1000;
+const HEARTBEAT_TIMEOUT_MS = 95 * 1000; // Matches 30s heartbeat interval cleanly
+const HEARTBEAT_GRACE_CREDIT_MS = 30 * 1000;
 const WEB_MEET_BASE_URL = process.env.WEB_APP_URL || 'https://ybconnect.in';
 
 const getRoomNameForRequest = (requestId) => {
@@ -53,24 +53,37 @@ const ensureBookingVideoSession = (callRequest) => {
   return { roomName, inAppMarker };
 };
 
-// Enforce maxParticipants: 2 at the LiveKit SFU server level when SDK is available
-const enforceOneToOneRoomLimits = async (roomName, emptyTimeoutSec = 300) => {
-  try {
-    const apiKey = process.env.LIVEKIT_API_KEY;
-    const apiSecret = process.env.LIVEKIT_API_SECRET;
-    const wsUrl = process.env.LIVEKIT_URL;
-    if (!apiKey || !apiSecret || !wsUrl || !livekitSdk?.RoomServiceClient) return;
+const getRoomServiceClient = () => {
+  const apiKey = process.env.LIVEKIT_API_KEY;
+  const apiSecret = process.env.LIVEKIT_API_SECRET;
+  const wsUrl = process.env.LIVEKIT_URL;
+  if (!apiKey || !apiSecret || !wsUrl || !livekitSdk?.RoomServiceClient) return null;
+  const httpUrl = wsUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://');
+  return new livekitSdk.RoomServiceClient(httpUrl, apiKey, apiSecret);
+};
 
-    const httpUrl = wsUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://');
-    const roomService = new livekitSdk.RoomServiceClient(httpUrl, apiKey, apiSecret);
+// Enforce maxParticipants: 2 + tight empty & departure timeouts at LiveKit SFU level
+const enforceOneToOneRoomLimits = async (roomName, emptyTimeoutSec = 180) => {
+  try {
+    const roomService = getRoomServiceClient();
+    if (!roomService) return;
     await roomService.createRoom({
       name: roomName,
       maxParticipants: 2, // Strictly 1 Student + 1 Mentor
       emptyTimeout: emptyTimeoutSec,
+      departureTimeout: 20, // Close room 20s after last participant leaves
     });
-  } catch (err) {
-    // Non-fatal: token identity lock + webhook guard still enforce 1:1
-  }
+  } catch (err) {}
+};
+
+// Server-enforced kill switch: forcibly closes room & boots lingering participants
+const forceCloseRoom = async (roomName) => {
+  if (!roomName) return;
+  try {
+    const roomService = getRoomServiceClient();
+    if (!roomService) return;
+    await roomService.deleteRoom(roomName);
+  } catch (err) {}
 };
 
 const createParticipantToken = async ({
@@ -450,8 +463,8 @@ const buildSessionAccessPayload = async (callRequest, userIdStr) => {
     };
   }
 
-  await enforceOneToOneRoomLimits(roomName, 300);
-  await recordParticipantJoin(callRequest, participantRole, new Date());
+await enforceOneToOneRoomLimits(roomName, 180);
+  // Real join is recorded by client 'join' event & LiveKit webhook once connected
 
   // Dynamically cap token TTL to remaining session time + 10 mins grace so users cannot burn extra hours
   const dynamicTtlSeconds = Math.max(300, Math.ceil((latestJoinMs - nowMs) / 1000));
@@ -707,14 +720,32 @@ const handleSessionEventCore = async ({ requestId, userIdStr, action, errorReaso
       callRequest.videoSession.overlapStartedAt = now;
     }
 
-    flushAttendanceTimers(callRequest, now);
+  flushAttendanceTimers(callRequest, now);
     await evaluateSessionState(callRequest, { isFinalCheck: false, referenceTime: now });
+
+    // Hard cutoff enforcement: never allow a room to burn free LiveKit minutes past +15m grace
+    const durationMins = Number(callRequest.durationMinutes) || 30;
+    const hardCutoffMs =
+      new Date(callRequest.scheduledAt).getTime() + (durationMins + 15) * 60 * 1000;
+    if (now.getTime() > hardCutoffMs) {
+      await forceCloseRoom(callRequest.videoSession.roomName);
+      callRequest._forceDisconnect = true;
+    }
+
     callRequest.markModified('videoSession');
     callRequest.markModified('zoomMeeting');
     await callRequest.save();
   } else if (action === 'leave') {
     await recordParticipantLeave(callRequest, role, now);
-  } else if (action === 'quota_error') {
+    // If both participants are out and call is already completed, close the LiveKit room immediately
+    if (
+      !callRequest.videoSession?.expertLastJoinedAt &&
+      !callRequest.videoSession?.studentLastJoinedAt &&
+      callRequest.videoSession?.status === 'completed'
+    ) {
+      await forceCloseRoom(callRequest.videoSession.roomName);
+    }
+  }else if (action === 'quota_error') {
     // Protect both student and mentor if LiveKit free plan / quota is reached
     ensureBookingVideoSession(callRequest);
     flushAttendanceTimers(callRequest, now);
@@ -743,13 +774,14 @@ exports.reportSessionEvent = async (req, res, next) => {
 
     return res.status(200).json({
       success: true,
-      data: {
+     data: {
         status: callRequest.status,
         paymentStatus: callRequest.paymentStatus,
         bothConnectedSeconds: callRequest.videoSession?.bothConnectedSeconds || 0,
         expertPresentSeconds: callRequest.videoSession?.expertPresentSeconds || 0,
         studentPresentSeconds: callRequest.videoSession?.studentPresentSeconds || 0,
-        videoSession: callRequest.videoSession,
+        forceDisconnect: Boolean(callRequest._forceDisconnect),
+        videoStatus: callRequest.videoSession?.status || 'waiting',
       },
     });
   } catch (error) {
@@ -790,13 +822,14 @@ exports.reportWebSessionEvent = async (req, res, next) => {
 
     return res.status(200).json({
       success: true,
-      data: {
+data: {
         status: callRequest.status,
         paymentStatus: callRequest.paymentStatus,
         bothConnectedSeconds: callRequest.videoSession?.bothConnectedSeconds || 0,
         expertPresentSeconds: callRequest.videoSession?.expertPresentSeconds || 0,
         studentPresentSeconds: callRequest.videoSession?.studentPresentSeconds || 0,
-        videoSession: callRequest.videoSession,
+        forceDisconnect: Boolean(callRequest._forceDisconnect),
+        videoStatus: callRequest.videoSession?.status || 'waiting',
       },
     });
   } catch (error) {
@@ -895,3 +928,5 @@ exports.livekitWebhook = async (req, res) => {
     return res.status(500).send('Webhook processing failed');
   }
 };
+
+exports.forceCloseRoom = forceCloseRoom;

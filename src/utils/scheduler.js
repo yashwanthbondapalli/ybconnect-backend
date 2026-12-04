@@ -3,28 +3,62 @@ const cron = require('node-cron');
 const axios = require('axios');
 const CallRequest = require('../models/CallRequest');
 const User = require('../models/User');
+const PushCampaign = require('../models/PushCampaign');
 const sendEmail = require('./emailHelper');
 const sendPushNotification = require('./pushHelper');
 const { evaluateSessionState } = require('./livekitHelper');
+const livekitController = require('../controllers/livekitController');
 
-async function sendEngagementNotification(title, messagesArray) {
+const hasValidPushToken = (userObj) =>
+  typeof userObj?.expoPushToken === 'string' &&
+  userObj.expoPushToken.startsWith('ExponentPushToken');
+
+// Fallback messages used ONLY if you have no active PushCampaign documents in MongoDB
+const FALLBACK_CAMPAIGNS = {
+  afternoon: {
+    title: 'Lunch Break Career Boost ⚡',
+    body: 'Quick break? Check out fresh jobs, referrals & live mentors on YB Connect!',
+    imageUrl: process.env.PUSH_BANNER_AFTERNOON || '',
+    targetScreen: 'Home',
+  },
+  evening: {
+    title: 'Right Advice, One Call Away 🚀',
+    body: 'Stuck on a project, interview, or career step? Talk 1:1 with a verified mentor tonight!',
+    imageUrl: process.env.PUSH_BANNER_EVENING || '',
+    targetScreen: 'Home',
+  },
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function broadcastPushNotification({
+  title,
+  body,
+  imageUrl = '',
+  targetScreen = 'Home',
+  onlyEmail = '',
+}) {
   try {
-    const randomMessage =
-      messagesArray[Math.floor(Math.random() * messagesArray.length)];
+    const query = {
+      isDeleted: { $ne: true },
+      accountStatus: 'active',
+      expoPushToken: { $exists: true, $nin: [null, ''] },
+    };
 
-    // Native collection query avoids Mongoose CastErrors on $ne / $nin / $exists
+    if (onlyEmail && onlyEmail.trim()) {
+      query.email = onlyEmail.trim().toLowerCase();
+    }
+
     const users = await User.collection
-      .find(
-        {
-          isDeleted: { $ne: true },
-          accountStatus: 'active',
-          expoPushToken: { $exists: true, $nin: [null, ''] },
-        },
-        { projection: { expoPushToken: 1 } }
-      )
+      .find(query, { projection: { expoPushToken: 1 } })
       .toArray();
 
-    if (!users || users.length === 0) return;
+    if (!users || users.length === 0) return 0;
+
+    const cleanImageUrl =
+      typeof imageUrl === 'string' && /^https:\/\//i.test(imageUrl.trim())
+        ? imageUrl.trim()
+        : '';
 
     const validPayloads = users
       .map((u) => u.expoPushToken)
@@ -32,88 +66,176 @@ async function sendEngagementNotification(title, messagesArray) {
         (token) =>
           typeof token === 'string' && token.startsWith('ExponentPushToken')
       )
-      .map((token) => ({
-        to: token,
-        sound: 'default',
-        title,
-        body: randomMessage,
-        data: { screen: 'Home' },
-      }));
+      .map((token) => {
+        const msg = {
+          to: token,
+          sound: 'default',
+          priority: 'high',
+          title,
+          body,
+          data: { screen: targetScreen || 'Home' },
+        };
+
+        if (cleanImageUrl) {
+          msg.richContent = { image: cleanImageUrl };
+        }
+
+        return msg;
+      });
 
     const BATCH_SIZE = 100;
     for (let i = 0; i < validPayloads.length; i += BATCH_SIZE) {
       const chunk = validPayloads.slice(i, i + BATCH_SIZE);
-      await axios
+    const res = await axios
         .post('https://exp.host/--/api/v2/push/send', chunk, {
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
           timeout: 10000,
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.error(
+            '❌ Expo push HTTP error:',
+            err.response?.data || err.message
+          );
+          return null;
+        });
+
+      if (res?.data) {
+        console.log('📬 Expo Push Response:', JSON.stringify(res.data));
+      }
+
+      if (i + BATCH_SIZE < validPayloads.length) {
+        await sleep(200);
+      }
     }
+
+    return validPayloads.length;
   } catch (error) {
-    console.error('❌ Error sending engagement notifications:', error.message);
+    console.error('❌ Error broadcasting push notifications:', error.message);
+    return 0;
+  }
+}
+
+// Picks the highest-priority / least-recently-sent active campaign from MongoDB for a given slot
+async function runScheduledSlotCampaign(slotName) {
+  try {
+    const now = new Date();
+    const campaign = await PushCampaign.findOne({
+      isActive: true,
+      slot: { $in: [slotName, 'any'] },
+      $or: [{ scheduledFor: null }, { scheduledFor: { $lte: now } }],
+    }).sort({ priority: -1, lastSentAt: 1, createdAt: 1 });
+
+    if (!campaign) {
+      const fallback = FALLBACK_CAMPAIGNS[slotName];
+      if (fallback) {
+        await broadcastPushNotification(fallback);
+      }
+      return;
+    }
+
+    const updateFields = { lastSentAt: now };
+    if (campaign.isOneTime) {
+      updateFields.isActive = false;
+    }
+
+    await PushCampaign.updateOne(
+      { _id: campaign._id },
+      {
+        $set: updateFields,
+        $inc: { sentCount: 1 },
+      }
+    );
+
+    const deliveredCount = await broadcastPushNotification({
+      title: campaign.title,
+      body: campaign.body,
+      imageUrl: campaign.imageUrl,
+      targetScreen: campaign.targetScreen,
+      onlyEmail: campaign.testEmail,
+    });
+
+    console.log(
+      `📣 Sent [${slotName}] campaign "${campaign.title}" to ${deliveredCount} device(s).`
+    );
+  } catch (error) {
+    console.error(`❌ Scheduled push error (${slotName}):`, error.message);
   }
 }
 
 // =========================================================================
-// 1. MORNING ENGAGEMENT CRON (9:00 AM IST)
+// 1. SCHEDULED DAILY PUSHES FROM DB (12:30 PM & 7:30 PM IST)
 // =========================================================================
 cron.schedule(
-  '0 9 * * *',
+  '30 12 * * *',
   async () => {
-    const morningMessages = [
-      'Rise and grind! 🚀 Got a burning career question? Connect with a mentor on YB Connect right now!',
-      'Good morning, achiever! ☕ Your future self is begging you to learn something new today. Jump into YB Connect!',
-      "Morning! The coffee is brewing, and top tech mentors are online. Don't ghost your dreams today! 👀",
-    ];
-    await sendEngagementNotification('YB Connect ☀️', morningMessages);
+    await runScheduledSlotCampaign('afternoon');
+  },
+  { timezone: 'Asia/Kolkata' }
+);
+
+cron.schedule(
+  '30 19 * * *',
+  async () => {
+    await runScheduledSlotCampaign('evening');
   },
   { timezone: 'Asia/Kolkata' }
 );
 
 // =========================================================================
-// 2. NOON ENGAGEMENT CRON (12:00 PM IST)
+// 2. INSTANT / VIRAL BLAST POLLER (Every 2 Mins — Atomic Lock Prevents Duplicates)
 // =========================================================================
-cron.schedule(
-  '0 12 * * *',
-  async () => {
-    const noonMessages = [
-      'Good Afternoon, achiever! ☕ Your future self is begging you to learn something new today. Jump into YB Connect!',
-      "Afternoon! Top tech mentors are online. Don't ghost your career goals today! 👀",
-    ];
-    await sendEngagementNotification('YB Connect ☀️', noonMessages);
-  },
-  { timezone: 'Asia/Kolkata' }
-);
+// cron.schedule('*/2 * * * *', async () => {
+//   try {
+//     const now = new Date();
+
+//     // Atomically lock & deactivate the campaign BEFORE sending so it never double-fires
+//     const instantCampaign = await PushCampaign.findOneAndUpdate(
+//       {
+//         isActive: true,
+//         slot: 'instant',
+//         $or: [{ scheduledFor: null }, { scheduledFor: { $lte: now } }],
+//       },
+//       {
+//         $set: { isActive: false, lastSentAt: now },
+//         $inc: { sentCount: 1 },
+//       },
+//       { sort: { priority: -1, createdAt: 1 }, returnDocument: 'after' }
+//     );
+
+//     if (!instantCampaign) return;
+
+//     const deliveredCount = await broadcastPushNotification({
+//       title: instantCampaign.title,
+//       body: instantCampaign.body,
+//       imageUrl: instantCampaign.imageUrl,
+//       targetScreen: instantCampaign.targetScreen,
+//       onlyEmail: instantCampaign.testEmail,
+//     });
+
+//     console.log(
+//       `🔥 Sent INSTANT blast "${instantCampaign.title}" to ${deliveredCount} device(s).`
+//     );
+//   } catch (error) {
+//     console.error('❌ Instant Push Cron Error:', error.message);
+//   }
+// });
 
 // =========================================================================
-// 3. AFTERNOON ENGAGEMENT CRON (3:00 PM IST)
+// 3. 5-MINUTE SESSION REMINDER CRON (Every 2 Mins — Push First, Email Fallback)
 // =========================================================================
-cron.schedule(
-  '0 15 * * *',
-  async () => {
-    const afternoonMessages = [
-      'Afternoon slump? Hit a roadblock in your code? 🛑 Unblock yourself instantly by talking to an expert!',
-      "The day is halfway done! Have you built your network today? Tap in and see who's live right now! 🔥",
-    ];
-    await sendEngagementNotification('YB Connect ⚡', afternoonMessages);
-  },
-  { timezone: 'Asia/Kolkata' }
-);
-
-// =========================================================================
-// 4. 5-MINUTE SESSION REMINDER CRON (Runs Every Minute)
-// =========================================================================
-cron.schedule('* * * * *', async () => {
+cron.schedule('*/2 * * * *', async () => {
   try {
     const now = new Date();
-    const inSixMins = new Date(now.getTime() + 6 * 60 * 1000);
+    const inSevenMins = new Date(now.getTime() + 7 * 60 * 1000);
 
-    // Native collection find bypasses Mongoose date & boolean operator casting
     const rawCandidates = await CallRequest.collection
       .find({
         status: 'accepted',
         paymentStatus: 'paid',
-        scheduledAt: { $gt: now, $lte: inSixMins },
+        scheduledAt: { $gt: now, $lte: inSevenMins },
         $or: [
           { reminderEmailSent: { $ne: true } },
           { reminderEmailSent: { $exists: false } },
@@ -122,7 +244,6 @@ cron.schedule('* * * * *', async () => {
       .toArray();
 
     for (const item of rawCandidates) {
-      // Atomically mark reminderEmailSent = true via native updateOne
       const lockResult = await CallRequest.collection.updateOne(
         {
           _id: item._id,
@@ -137,8 +258,8 @@ cron.schedule('* * * * *', async () => {
       if (!lockResult.modifiedCount) continue;
 
       const session = await CallRequest.findById(item._id)
-        .populate('requester', 'name email')
-        .populate('recipient', 'name email');
+        .populate('requester', 'name email expoPushToken')
+        .populate('recipient', 'name email expoPushToken');
 
       if (!session || !session.requester || !session.recipient) continue;
 
@@ -148,34 +269,42 @@ cron.schedule('* * * * *', async () => {
         sendPushNotification(
           session.recipient._id,
           '🚨 Session Starts in 5 Minutes!',
-          `Your ${durationMins}m call with ${session.requester.name} is unlocked! Tap Bookings to start the video call.`
+          `Your ${durationMins}m call with ${session.requester.name} is unlocked! Tap Bookings to start.`
         ),
         sendPushNotification(
           session.requester._id,
           '🚨 Session Starts in 5 Minutes!',
-          `Your ${durationMins}m call with ${session.recipient.name} is unlocked! Tap Bookings to join the video call.`
+          `Your ${durationMins}m call with ${session.recipient.name} is unlocked! Tap Bookings to join.`
         ),
       ]).catch(() => {});
 
-      await Promise.all([
-        session.recipient.email &&
+      const emailTasks = [];
+      if (session.recipient.email && !hasValidPushToken(session.recipient)) {
+        emailTasks.push(
           sendEmail({
             email: session.recipient.email,
+            priority: 'normal',
             subject: '🚨 Your YB Connect Session Starts in 5 Minutes!',
-            message: `Hi ${session.recipient.name},\n\nYour student ${session.requester.name} is ready! Your ${durationMins}-minute 1:1 session ("${session.topic}") starts in 5 minutes.\n\n🎥 How to join:\nOpen the YB Connect app -> Go to the "Bookings" tab -> Tap "Start Video Call".\n\nHave a great mentorship session!`,
-          }),
-        session.requester.email &&
+            message: `Hi ${session.recipient.name},\n\nYour ${durationMins}-minute 1:1 session ("${session.topic}") with learner ${session.requester.name} starts in 5 minutes.\n\nOpen YB Connect -> Bookings -> Start Video Call.`,
+          })
+        );
+      }
+      if (session.requester.email && !hasValidPushToken(session.requester)) {
+        emailTasks.push(
           sendEmail({
             email: session.requester.email,
+            priority: 'normal',
             subject: '🚨 Your YB Connect Session Starts in 5 Minutes!',
-            message: `Hi ${session.requester.name},\n\nYour mentor ${session.recipient.name} is ready! Your ${durationMins}-minute 1:1 session ("${session.topic}") starts in 5 minutes.\n\n🎥 How to join:\nOpen the YB Connect app -> Go to the "Bookings" tab -> Tap "Join Video Call".\n\nHave a great learning session!`,
-          }),
-      ]).catch((err) => {
-        console.error(
-          `Reminder email error for session ${session._id}:`,
-          err.message
+            message: `Hi ${session.requester.name},\n\nYour ${durationMins}-minute 1:1 session ("${session.topic}") with ${session.recipient.name} starts in 5 minutes.\n\nOpen YB Connect -> Bookings -> Join Video Call.`,
+          })
         );
-      });
+      }
+
+      if (emailTasks.length > 0) {
+        await Promise.all(emailTasks).catch((err) => {
+          console.error(`Reminder email error (${session._id}):`, err.message);
+        });
+      }
     }
   } catch (error) {
     console.error('❌ 5-Min Reminder Cron Error:', error.message);
@@ -183,14 +312,13 @@ cron.schedule('* * * * *', async () => {
 });
 
 // =========================================================================
-// 5. REAL-TIME SESSION COMPLETION, NO-SHOW & UNPAID EXPIRY CRON (Every 2 Mins)
+// 4. SESSION COMPLETION, ZOMBIE ROOM KILLER & UNPAID EXPIRY CRON (Every 2 Mins)
 // =========================================================================
 cron.schedule('*/2 * * * *', async () => {
   try {
     const now = new Date();
     const fiveMinsAgo = new Date(now.getTime() - 5 * 60 * 1000);
 
-    // 5A. Auto-cancel unpaid bookings whose scheduled start time has already passed
     await CallRequest.collection.updateMany(
       {
         status: { $in: ['pending', 'holding', 'offer_made', 'accepted'] },
@@ -207,7 +335,6 @@ cron.schedule('*/2 * * * *', async () => {
       }
     );
 
-    // 5B. Reconcile paid sessions whose scheduledAt is in the past
     const rawReconcile = await CallRequest.collection
       .find({
         status: 'accepted',
@@ -231,7 +358,6 @@ cron.schedule('*/2 * * * *', async () => {
         ? new Date(session.scheduledEndAt).getTime()
         : startMs + durationMins * 60 * 1000;
 
-      // Wait until at least 5 minutes after the session's scheduled end time before final evaluation
       if (now.getTime() < endMs + 5 * 60 * 1000) {
         continue;
       }
@@ -243,6 +369,19 @@ cron.schedule('*/2 * * * *', async () => {
       session.markModified('videoSession');
       session.markModified('zoomMeeting');
       await session.save();
+
+      const roomName =
+        session.videoSession?.roomName || session.zoomMeeting?.meetingId;
+      const isFinalized = session.status === 'completed';
+      const isPastHardCutoff = now.getTime() >= endMs + 15 * 60 * 1000;
+
+      if (
+        roomName &&
+        (isFinalized || isPastHardCutoff) &&
+        typeof livekitController.forceCloseRoom === 'function'
+      ) {
+        await livekitController.forceCloseRoom(roomName);
+      }
 
       const outcome =
         session.videoSession?.status || session.zoomMeeting?.status;
@@ -258,8 +397,8 @@ cron.schedule('*/2 * * * *', async () => {
           session.requester.email &&
             sendEmail({
               email: session.requester.email,
-              subject:
-                '🔄 Session Refund Credited to Your YB Connect Wallet',
+              priority: 'critical',
+              subject: '🔄 Session Refund Credited to Your YB Connect Wallet',
               message: `Hi ${session.requester.name},\n\nBecause your scheduled session ("${session.topic}") with ${mentorName} was not completed by the mentor, 100% of your payment (₹${session.amount}) has been credited to your Refund Wallet.\n\nYou can withdraw it directly from your Dashboard in the YB Connect app.\n\nThank you,\nYour YB Connect Team`,
             }),
         ]).catch(() => {});

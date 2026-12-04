@@ -1,17 +1,26 @@
 // backend/src/controllers/requestController.js
+const mongoose = require('mongoose');
 const CallRequest = require('../models/CallRequest');
 const Profile = require('../models/Profile');
+const User = require('../models/User');
 const sendEmail = require('../utils/emailHelper');
 const sendPushNotification = require('../utils/pushHelper');
 const { ensureBookingVideoSession } = require('../utils/livekitHelper');
-const mongoose = require('mongoose');
+
 const DEFAULT_FLOOR_BY_DURATION = {
-  10: 10, // Kept at 10 so your ₹10 test sessions work seamlessly
+  10: 10, // Change to 199 before Play Store launch if you no longer need ₹10 test calls
   20: 299,
   30: 499,
   40: 599,
   60: 999,
 };
+
+const NUDGE_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes between nudges
+const nudgeCooldownMap = new Map();
+
+const hasValidPushToken = (userObj) =>
+  typeof userObj?.expoPushToken === 'string' &&
+  userObj.expoPushToken.startsWith('ExponentPushToken');
 
 const formatIST = (dateInput) => {
   if (!dateInput) return 'TBD';
@@ -97,7 +106,7 @@ exports.createCallRequest = async (req, res, next) => {
 };
 
 // ==========================================
-// 🚀 CASE 2: STUDENT REQUESTS A SPECIFIC SLOT & PACKAGE (APPROVAL-FIRST)
+// CASE 2: STUDENT REQUESTS A SPECIFIC SLOT & PACKAGE (APPROVAL-FIRST)
 // @route POST /api/v1/requests/instant-hold
 // ==========================================
 exports.createInstantHold = async (req, res, next) => {
@@ -151,7 +160,6 @@ exports.createInstantHold = async (req, res, next) => {
 
     const slotEndMs = slotStartMs + requestedDuration * 60 * 1000;
 
-    // Check if the mentor already approved another session in this time window
     const overlappingRequest = await findOverlappingBooking(recipientId, slotStartMs, slotEndMs);
     if (overlappingRequest) {
       return res.status(409).json({
@@ -160,7 +168,6 @@ exports.createInstantHold = async (req, res, next) => {
       });
     }
 
-    // Create the booking in 'pending' status (Wait for Mentor Approval before payment!)
     const callRequest = new CallRequest({
       requester: req.user.id,
       recipient: recipientId,
@@ -180,23 +187,31 @@ exports.createInstantHold = async (req, res, next) => {
 
     const populated = await CallRequest.findById(callRequest._id)
       .populate('requester', 'name email')
-      .populate('recipient', 'name email');
+      .populate('recipient', 'name email expoPushToken');
 
-    // Notify the Mentor immediately via Push + Email
+    // Push-first; fallback to email only if Mentor lacks an active push token
     try {
       const istString = formatIST(slotStartMs);
-      await Promise.all([
+      const notifyTasks = [
         sendPushNotification(
           recipientId,
           '📩 New Session Request!',
           `${populated.requester.name} requested a ${requestedDuration}m call (₹${amount}) on ${istString}. Tap to Accept or Decline!`
         ),
-        sendEmail({
-          email: populated.recipient.email,
-          subject: `📩 New Booking Request from ${populated.requester.name}`,
-          message: `Hi ${populated.recipient.name},\n\n${populated.requester.name} has requested a 1:1 mentorship session with you!\n\nDetails:\n- Topic: ${populated.topic}\n- Message: ${populated.message || 'N/A'}\n- Package: ${requestedDuration} Minutes (₹${amount})\n- Requested Time: ${istString} (IST)\n\nPlease open the YB Connect app -> Go to the "Bookings" tab -> Tap "Accept Request" or "Decline". Once you accept, the student will complete payment to lock the call.\n\nThank you,\nYour YB Connect Team`,
-        }),
-      ]);
+      ];
+
+      if (populated.recipient?.email && !hasValidPushToken(populated.recipient)) {
+        notifyTasks.push(
+          sendEmail({
+            email: populated.recipient.email,
+            priority: 'normal',
+            subject: `📩 New Booking Request from ${populated.requester.name}`,
+            message: `Hi ${populated.recipient.name},\n\n${populated.requester.name} has requested a 1:1 mentorship session with you!\n\nDetails:\n- Topic: ${populated.topic}\n- Message: ${populated.message || 'N/A'}\n- Package: ${requestedDuration} Minutes (₹${amount})\n- Requested Time: ${istString} (IST)\n\nOpen YB Connect -> Bookings -> Accept or Decline.`,
+          })
+        );
+      }
+
+      await Promise.all(notifyTasks);
     } catch (notifyErr) {
       console.error('Failed to send new request notification:', notifyErr.message);
     }
@@ -208,19 +223,18 @@ exports.createInstantHold = async (req, res, next) => {
 };
 
 // ==========================================
-// FETCH ALL BOOKINGS FOR LOGGED-IN USER
+// FETCH BOOKINGS FOR LOGGED-IN USER (Capped + Stripped of Heavy Webhook Arrays)
 // ==========================================
 exports.getRequests = async (req, res, next) => {
   try {
     let requests = await CallRequest.find({
       $or: [{ requester: req.user.id }, { recipient: req.user.id }],
     })
-     // Inside exports.getRequests:
-.populate('requester', 'name slug profileImage')
-.populate('recipient', 'name slug profileImage')
-
-
+      .select('-videoSession.processedWebhookIds')
+      .populate('requester', 'name slug profileImage')
+      .populate('recipient', 'name slug profileImage')
       .sort({ createdAt: -1 })
+      .limit(60)
       .lean();
 
     requests = requests.map((reqData) => {
@@ -250,7 +264,7 @@ exports.getRequests = async (req, res, next) => {
 };
 
 // =========================================================================
-// 🚀 UPDATE STATUS (MENTOR ACCEPT / REJECT / 1-HR EMERGENCY CANCEL / STUDENT CANCEL)
+// UPDATE STATUS (MENTOR ACCEPT / REJECT / 1-HR EMERGENCY CANCEL / STUDENT CANCEL)
 // @route PUT /api/v1/requests/:id/status
 // =========================================================================
 exports.updateRequestStatus = async (req, res, next) => {
@@ -269,8 +283,8 @@ exports.updateRequestStatus = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Booking request not found.' });
     }
 
-    const isRecipient = callRequest.recipient.toString() === req.user.id; // Mentor / Expert
-    const isRequester = callRequest.requester.toString() === req.user.id; // Student
+    const isRecipient = callRequest.recipient.toString() === req.user.id;
+    const isRequester = callRequest.requester.toString() === req.user.id;
 
     if (!isRecipient && !isRequester) {
       return res.status(403).json({ success: false, error: 'Unauthorized' });
@@ -283,13 +297,10 @@ exports.updateRequestStatus = async (req, res, next) => {
       });
     }
 
-    let notificationAction = null; // Tracks which email/push notification to fire after save
+    let notificationAction = null;
 
-    // ====================================================================
     // 1. MENTOR (EXPERT) ACTIONS
-    // ====================================================================
     if (isRecipient) {
-      // CASE 1A: Mentor Accepts a Direct Slot Request ('pending' -> 'accepted')
       if (status === 'accepted') {
         if (!callRequest.scheduledAt) {
           return res.status(400).json({
@@ -327,10 +338,7 @@ exports.updateRequestStatus = async (req, res, next) => {
         callRequest.expiresAt = undefined;
         ensureBookingVideoSession(callRequest);
         notificationAction = 'mentor_accepted';
-      }
-
-      // CASE 1B: Mentor Rejects / Declines an Unpaid Request
-      else if (status === 'rejected') {
+      } else if (status === 'rejected') {
         if (callRequest.paymentStatus === 'paid') {
           return res.status(400).json({
             success: false,
@@ -342,16 +350,12 @@ exports.updateRequestStatus = async (req, res, next) => {
         callRequest.cancelReason = cancelReason ? cancelReason.trim() : 'Declined by mentor';
         callRequest.cancelledAt = new Date();
         notificationAction = 'mentor_rejected';
-      }
-
-      // CASE 1C: Mentor Emergency Cancellation (Allowed up to 1 Hour Before scheduledAt!)
-      else if (status === 'cancelled') {
+      } else if (status === 'cancelled') {
         const startMs = callRequest.scheduledAt
           ? new Date(callRequest.scheduledAt).getTime()
           : 0;
         const oneHourMs = 60 * 60 * 1000;
 
-        // Enforce 1-hour cutoff strictly for paid confirmed sessions
         if (callRequest.paymentStatus === 'paid' && startMs > 0) {
           const timeRemainingMs = startMs - Date.now();
           if (timeRemainingMs < oneHourMs) {
@@ -373,7 +377,6 @@ exports.updateRequestStatus = async (req, res, next) => {
             : 'Emergency cancellation by mentor';
         callRequest.cancelledAt = new Date();
 
-        // If the student had already paid, route 100% of funds to Student's Refund Wallet!
         if (wasPaid) {
           callRequest.paymentStatus = 'failed';
           ensureBookingVideoSession(callRequest);
@@ -386,10 +389,7 @@ exports.updateRequestStatus = async (req, res, next) => {
         } else {
           notificationAction = 'mentor_cancelled_unpaid';
         }
-      }
-
-      // CASE 1D: Mentor Sends a Custom Time/Price Offer (Negotiation fallback)
-      else if (status === 'offer_made') {
+      } else if (status === 'offer_made') {
         if (!amount || !proposedSlots || proposedSlots.length === 0) {
           return res.status(400).json({
             success: false,
@@ -419,11 +419,8 @@ exports.updateRequestStatus = async (req, res, next) => {
       }
     }
 
-    // ====================================================================
     // 2. STUDENT (REQUESTER) ACTIONS
-    // ====================================================================
     else if (isRequester) {
-      // CASE 2A: Student Accepts a Custom Offer from Mentor
       if (status === 'accepted') {
         if (callRequest.status !== 'offer_made') {
           return res.status(400).json({
@@ -460,10 +457,7 @@ exports.updateRequestStatus = async (req, res, next) => {
         callRequest.status = 'accepted';
         callRequest.expertApprovedAt = new Date();
         ensureBookingVideoSession(callRequest);
-      }
-
-      // CASE 2B: Student Withdraws an Unpaid Request
-      else if (status === 'cancelled') {
+      } else if (status === 'cancelled') {
         if (callRequest.paymentStatus === 'paid') {
           return res.status(400).json({
             success: false,
@@ -485,56 +479,71 @@ exports.updateRequestStatus = async (req, res, next) => {
     await callRequest.save();
 
     callRequest = await CallRequest.findById(req.params.id)
-      .populate('requester', 'name email slug profileImage')
-      .populate('recipient', 'name email slug profileImage');
+      .select('-videoSession.processedWebhookIds')
+      .populate('requester', 'name email slug profileImage expoPushToken')
+      .populate('recipient', 'name email slug profileImage expoPushToken');
 
-    // ====================================================================
-    // 3. DISPATCH REAL-TIME PUSH + EMAIL NOTIFICATIONS
-    // ====================================================================
+    // 3. PUSH-FIRST NOTIFICATIONS (Email fallback if no push token; Critical email always for Paid Refund)
     try {
       const student = callRequest.requester;
       const expert = callRequest.recipient;
       const istTime = formatIST(callRequest.scheduledAt);
       const dur = callRequest.durationMinutes || 30;
+      const studentHasPush = hasValidPushToken(student);
 
       if (notificationAction === 'mentor_accepted') {
-        await Promise.all([
+        const tasks = [
           sendPushNotification(
             student._id,
             '✅ Request Accepted! Complete Payment',
             `${expert.name} accepted your ${dur}m session for ${istTime}. Tap Bookings to pay ₹${callRequest.amount} and confirm!`
           ),
-          sendEmail({
-            email: student.email,
-            subject: `✅ ${expert.name} Accepted Your Session Request!`,
-            message: `Hi ${student.name.split(' ')[0]},\n\nGreat news! ${expert.name} has accepted your request for a ${dur}-minute 1:1 session ("${callRequest.topic}").\n\nScheduled Time: ${istTime} (IST)\nSession Fee: ₹${callRequest.amount}\n\n👉 Next Step: Open the YB Connect app -> Go to the "Bookings" tab -> Tap "Pay ₹${callRequest.amount} to Confirm" to lock in your video call.\n\nThank you,\nYour YB Connect Team`,
-          }),
-        ]);
+        ];
+        if (student.email && !studentHasPush) {
+          tasks.push(
+            sendEmail({
+              email: student.email,
+              priority: 'normal',
+              subject: `✅ ${expert.name} Accepted Your Session Request!`,
+              message: `Hi ${student.name.split(' ')[0]},\n\n${expert.name} accepted your ${dur}-minute 1:1 session ("${callRequest.topic}") for ${istTime} (IST).\nSession Fee: ₹${callRequest.amount}\n\nOpen YB Connect -> Bookings -> Pay ₹${callRequest.amount} to confirm.`,
+            })
+          );
+        }
+        await Promise.all(tasks);
       } else if (notificationAction === 'mentor_rejected') {
-        await Promise.all([
+        const tasks = [
           sendPushNotification(
             student._id,
             'Session Request Declined',
             `${expert.name} is unavailable for "${callRequest.topic}" at that time. No payment was charged.`
           ),
-          sendEmail({
-            email: student.email,
-            subject: `Update on your session request with ${expert.name}`,
-            message: `Hi ${student.name.split(' ')[0]},\n\n${expert.name} was unable to accept your session request for "${callRequest.topic}" (${istTime}).\nReason: ${callRequest.cancelReason}\n\nNo payment was charged. You are welcome to request another available slot or explore other mentors on YB Connect.\n\nThank you,\nYour YB Connect Team`,
-          }),
-        ]);
+        ];
+        if (student.email && !studentHasPush) {
+          tasks.push(
+            sendEmail({
+              email: student.email,
+              priority: 'normal',
+              subject: `Update on your session request with ${expert.name}`,
+              message: `Hi ${student.name.split(' ')[0]},\n\n${expert.name} was unable to accept your session request for "${callRequest.topic}" (${istTime}).\nReason: ${callRequest.cancelReason}\n\nNo payment was charged.`,
+            })
+          );
+        }
+        await Promise.all(tasks);
       } else if (notificationAction === 'mentor_cancelled_paid') {
+        // Financial refund -> ALWAYS send Push + Critical Email
         await Promise.all([
           sendPushNotification(
             student._id,
             '⚠️ Session Cancelled • 100% Refund Credited',
             `${expert.name} had an emergency and cancelled the session on ${istTime}. ₹${callRequest.amount} is now in your Refund Wallet.`
           ),
-          sendEmail({
-            email: student.email,
-            subject: `⚠️ Session Cancelled by ${expert.name} - 100% Refund Credited`,
-            message: `Hi ${student.name.split(' ')[0]},\n\nUnfortunately, ${expert.name} had to cancel your upcoming session ("${callRequest.topic}") scheduled for ${istTime} (IST).\n\nReason from Mentor: "${callRequest.cancelReason}"\n\n💰 100% Refund Issued: Your full payment of ₹${callRequest.amount} has been automatically credited to your YB Connect Refund Wallet. You can withdraw it directly from your Dashboard in the app.\n\nWe apologize for the inconvenience.\nYour YB Connect Team`,
-          }),
+          student.email &&
+            sendEmail({
+              email: student.email,
+              priority: 'critical',
+              subject: `⚠️ Session Cancelled by ${expert.name} - 100% Refund Credited`,
+              message: `Hi ${student.name.split(' ')[0]},\n\nUnfortunately, ${expert.name} had to cancel your upcoming session ("${callRequest.topic}") scheduled for ${istTime} (IST).\n\nReason: "${callRequest.cancelReason}"\n\n💰 100% Refund Issued: Your full payment of ₹${callRequest.amount} has been automatically credited to your YB Connect Refund Wallet. You can withdraw it directly from your Dashboard in the app.\n\nWe apologize for the inconvenience.\nYour YB Connect Team`,
+            }),
         ]);
       } else if (notificationAction === 'mentor_cancelled_unpaid') {
         await sendPushNotification(
@@ -543,18 +552,24 @@ exports.updateRequestStatus = async (req, res, next) => {
           `${expert.name} cancelled the unpaid session for "${callRequest.topic}".`
         );
       } else if (notificationAction === 'mentor_offer_made') {
-        await Promise.all([
+        const tasks = [
           sendPushNotification(
             student._id,
             'Offer Received! 🔔',
             `${expert.name} sent you an offer of ₹${callRequest.amount} (${dur}m). Tap to review and pick a slot!`
           ),
-          sendEmail({
-            email: student.email,
-            subject: `🔔 Action Required: ${expert.name} sent you an offer!`,
-            message: `Hi ${student.name.split(' ')[0]},\n\n${expert.name} reviewed your request and proposed time slots for ₹${callRequest.amount} (${dur} mins).\n\nOpen the YB Connect app -> Go to "Bookings" to select a time and pay.\n\nThank you,\nYour YB Connect Team`,
-          }),
-        ]);
+        ];
+        if (student.email && !studentHasPush) {
+          tasks.push(
+            sendEmail({
+              email: student.email,
+              priority: 'normal',
+              subject: `🔔 Action Required: ${expert.name} sent you an offer!`,
+              message: `Hi ${student.name.split(' ')[0]},\n\n${expert.name} reviewed your request and proposed time slots for ₹${callRequest.amount} (${dur} mins).\n\nOpen YB Connect -> Bookings to select a time and pay.`,
+            })
+          );
+        }
+        await Promise.all(tasks);
       }
     } catch (notifyErr) {
       console.error('⚠️ Notification dispatch warning:', notifyErr.message);
@@ -600,7 +615,7 @@ exports.submitReview = async (req, res, next) => {
 
     const reviewObj = {
       rating: Math.min(5, Math.max(1, Number(rating) || 5)),
-      feedback: feedback || '',
+      feedback: typeof feedback === 'string' ? feedback.trim().slice(0, 1000) : '',
       submittedAt: new Date(),
     };
 
@@ -621,6 +636,8 @@ exports.submitReview = async (req, res, next) => {
   }
 };
 
+// @desc    Get all reviews for a mentor (Batched 3-query lookup — fixes N+1 DB overload)
+// @route   GET /api/v1/requests/expert/:expertId/reviews
 exports.getExpertReviews = async (req, res, next) => {
   try {
     const { expertId } = req.params;
@@ -628,23 +645,51 @@ exports.getExpertReviews = async (req, res, next) => {
       return res.status(400).json({ success: false, error: 'Invalid expert ID' });
     }
 
-    const rawReviews = await CallRequest.collection.find({
-      recipient: new mongoose.Types.ObjectId(expertId),
-      status: 'completed',
-      $or: [
-        { 'review.rating': { $exists: true } },
-        { 'zoomMeeting.review.rating': { $exists: true } },
-      ],
-    }).toArray();
+    const rawReviews = await CallRequest.collection
+      .find(
+        {
+          recipient: new mongoose.Types.ObjectId(expertId),
+          status: 'completed',
+          $or: [
+            { 'review.rating': { $exists: true } },
+            { 'zoomMeeting.review.rating': { $exists: true } },
+          ],
+        },
+        {
+          projection: {
+            requester: 1,
+            review: 1,
+            'zoomMeeting.review': 1,
+            createdAt: 1,
+          },
+        }
+      )
+      .toArray();
 
-    const User = require('../models/User');
-    const Profile = require('../models/Profile');
-    let reviews = await Promise.all(
-      rawReviews.map(async (item) => {
-        const reqUser = await User.findById(item.requester).select('name slug').lean();
-        const reqProfile = await Profile.findOne({ user: item.requester }).select('profileImage').lean();
+    const requesterIds = [
+      ...new Set(rawReviews.map((item) => String(item.requester)).filter(Boolean)),
+    ].map((id) => new mongoose.Types.ObjectId(id));
+
+    const [usersList, profilesList] =
+      requesterIds.length > 0
+        ? await Promise.all([
+            User.find({ _id: { $in: requesterIds } }).select('name slug').lean(),
+            Profile.find({ user: { $in: requesterIds } }).select('user profileImage').lean(),
+          ])
+        : [[], []];
+
+    const userMap = new Map(usersList.map((u) => [String(u._id), u]));
+    const profileMap = new Map(profilesList.map((p) => [String(p.user), p]));
+
+    const reviews = rawReviews
+      .map((item) => {
+        const uid = String(item.requester);
+        const reqUser = userMap.get(uid);
+        const reqProfile = profileMap.get(uid);
+        const resolvedReview = item.review || item.zoomMeeting?.review || null;
         return {
-          ...item,
+          _id: item._id,
+          review: resolvedReview,
           requester: {
             _id: item.requester,
             name: reqUser?.name || 'User',
@@ -653,37 +698,26 @@ exports.getExpertReviews = async (req, res, next) => {
           },
         };
       })
-    );
-
-    reviews = reviews
-      .map((reqItem) => {
-        if (reqItem.zoomMeeting && reqItem.zoomMeeting.review && !reqItem.review) {
-          reqItem.review = reqItem.zoomMeeting.review;
-        }
-        return reqItem;
-      })
       .sort((a, b) => {
-        const dateA = new Date(a.review?.submittedAt || a.zoomMeeting?.review?.submittedAt || 0).getTime();
-        const dateB = new Date(b.review?.submittedAt || b.zoomMeeting?.review?.submittedAt || 0).getTime();
+        const dateA = new Date(a.review?.submittedAt || 0).getTime();
+        const dateB = new Date(b.review?.submittedAt || 0).getTime();
         return dateB - dateA;
       });
 
-    let totalRating = 0;
     let averageRating = 0;
-
     if (reviews.length > 0) {
-      totalRating = reviews.reduce((sum, reqItem) => sum + (reqItem.review?.rating || 0), 0);
-      averageRating = (totalRating / reviews.length).toFixed(1);
+      const totalRating = reviews.reduce((sum, reqItem) => sum + (reqItem.review?.rating || 0), 0);
+      averageRating = Number((totalRating / reviews.length).toFixed(1));
     }
 
     res.status(200).json({
       success: true,
       count: reviews.length,
       stats: {
-        averageRating: Number(averageRating),
+        averageRating,
         totalReviews: reviews.length,
       },
-      data: reviews,
+      data: reviews.slice(0, 50),
     });
   } catch (error) {
     next(error);
@@ -725,32 +759,68 @@ exports.deleteReview = async (req, res, next) => {
 };
 
 // ==========================================
-// 🚀 SEND MEETING REMINDER NUDGE (MAX 5)
+// SEND MEETING REMINDER NUDGE (MAX 5, AUTH-LOCKED, 2-MIN COOLDOWN, PUSH-FIRST)
 // ==========================================
 exports.sendNudge = async (req, res, next) => {
   try {
     const { customMessage } = req.body;
     const request = await CallRequest.findById(req.params.id)
-      .populate('requester', 'name email')
-      .populate('recipient', 'name email');
+      .populate('requester', 'name email expoPushToken')
+      .populate('recipient', 'name email expoPushToken');
 
     if (!request) {
       return res.status(404).json({ success: false, error: 'Request not found' });
     }
 
-    if (request.nudgesSent >= 5) {
+    const isRequester = request.requester._id.toString() === req.user.id;
+    const isRecipient = request.recipient._id.toString() === req.user.id;
+
+    // Security check: only participants of this booking can send reminders
+    if (!isRequester && !isRecipient) {
+      return res.status(403).json({
+        success: false,
+        error: 'Unauthorized: You are not part of this session.',
+      });
+    }
+
+    if (
+      request.status !== 'accepted' ||
+      !['paid', 'payout_ready'].includes(request.paymentStatus)
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Reminders can only be sent for confirmed paid sessions.',
+      });
+    }
+
+    if ((request.nudgesSent || 0) >= 5) {
       return res.status(400).json({ success: false, error: 'Maximum reminders sent.' });
     }
 
-    const isRequester = request.requester._id.toString() === req.user.id;
+    // 2-minute anti-spam cooldown per booking/user
+    const cooldownKey = `${request._id}_${req.user.id}`;
+    const lastSentAt = nudgeCooldownMap.get(cooldownKey) || 0;
+    const elapsedMs = Date.now() - lastSentAt;
+    if (elapsedMs < NUDGE_COOLDOWN_MS) {
+      const waitSec = Math.ceil((NUDGE_COOLDOWN_MS - elapsedMs) / 1000);
+      return res.status(429).json({
+        success: false,
+        error: `Please wait ${waitSec} seconds before sending another reminder.`,
+      });
+    }
+    nudgeCooldownMap.set(cooldownKey, Date.now());
+    if (nudgeCooldownMap.size > 500) {
+      nudgeCooldownMap.clear();
+    }
+
     const sender = isRequester ? request.requester : request.recipient;
     const receiver = isRequester ? request.recipient : request.requester;
 
     const senderFirstName = sender.name.split(' ')[0];
     const defaultMsg = `${senderFirstName} is waiting for you in the YB Connect video call room. Please join now!`;
     const finalNotificationMsg =
-      customMessage && customMessage.trim() !== ''
-        ? `${senderFirstName} says: "${customMessage.trim()}"`
+      typeof customMessage === 'string' && customMessage.trim() !== ''
+        ? `${senderFirstName} says: "${customMessage.trim().slice(0, 200)}"`
         : defaultMsg;
 
     request.nudgesSent = (request.nudgesSent || 0) + 1;
@@ -760,13 +830,17 @@ exports.sendNudge = async (req, res, next) => {
       await sendPushNotification(receiver._id, 'Video Call Reminder! ⏰', finalNotificationMsg);
     } catch (pushErr) {}
 
-    try {
-      await sendEmail({
-        email: receiver.email,
-        subject: `🔔 Urgent: ${senderFirstName} is waiting in your YB Connect call!`,
-        message: `Hi ${receiver.name.split(' ')[0]},\n\n${finalNotificationMsg}\n\nOpen the YB Connect app and go to your Bookings tab to join the video call.\n\nThank you,\nYour YB Connect Team`,
-      });
-    } catch (emailErr) {}
+    // Save Brevo quota: send nudge email ONLY if receiver has no active push token
+    if (receiver.email && !hasValidPushToken(receiver)) {
+      try {
+        await sendEmail({
+          email: receiver.email,
+          priority: 'normal',
+          subject: `🔔 Urgent: ${senderFirstName} is waiting in your YB Connect call!`,
+          message: `Hi ${receiver.name.split(' ')[0]},\n\n${finalNotificationMsg}\n\nOpen the YB Connect app and go to your Bookings tab to join the video call.\n\nThank you,\nYour YB Connect Team`,
+        });
+      } catch (emailErr) {}
+    }
 
     res.status(200).json({ success: true, nudgesSent: request.nudgesSent });
   } catch (error) {

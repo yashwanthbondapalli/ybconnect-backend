@@ -18,12 +18,13 @@ if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
   console.error('⛔ FATAL ERROR: Razorpay API keys are missing from your .env file!');
 }
 
-// Supports all valid UPI handles including alphanumeric bank suffixes (e.g., @ybl, @okaxis, @kotak811)
 const UPI_REGEX = /^[a-zA-Z0-9.\-_]{2,64}@[a-zA-Z0-9.\-_]{2,32}$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const PHONE_REGEX = /^[0-9+\-\s]{10,16}$/;
 const IFSC_REGEX = /^[A-Z]{4}0[A-Z0-9]{6}$/;
 const ACCOUNT_NUM_REGEX = /^[0-9]{9,18}$/;
+
+
 
 // Timing-safe HMAC comparison to prevent timing attacks
 const safeCompareHex = (expectedHex, receivedHex) => {
@@ -99,6 +100,14 @@ exports.createOrder = async (req, res) => {
       });
     }
 
+    // Block payment if the scheduled time slot has already passed
+    if (callRequest.scheduledAt && new Date(callRequest.scheduledAt).getTime() <= Date.now()) {
+      return res.status(400).json({
+        success: false,
+        error: 'This time slot has already passed. Please request a new slot.',
+      });
+    }
+
     if (!callRequest.amount || callRequest.amount <= 0 || isNaN(callRequest.amount)) {
       return res.status(400).json({
         success: false,
@@ -106,7 +115,7 @@ exports.createOrder = async (req, res) => {
       });
     }
 
-    const expertProfile = await Profile.findOne({ user: callRequest.recipient });
+    const expertProfile = await Profile.findOne({ user: callRequest.recipient }).lean();
     if (!expertProfile) {
       return res.status(400).json({
         success: false,
@@ -114,7 +123,6 @@ exports.createOrder = async (req, res) => {
       });
     }
 
-    // Lock in LiveKit room markers before creating Razorpay order
     ensureBookingVideoSession(callRequest);
 
     const totalAmountPaise = Math.round(Number(callRequest.amount) * 100);
@@ -170,7 +178,6 @@ exports.verifyPayment = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Request not found' });
     }
 
-    // IDOR Protection: Only the requester can verify payment
     if (callRequest.requester.toString() !== req.user._id.toString()) {
       return res.status(403).json({
         success: false,
@@ -185,7 +192,6 @@ exports.verifyPayment = async (req, res, next) => {
       });
     }
 
-    // Native collection lookup prevents Mongoose CastError on `_id: { $ne: ... }`
     const duplicatePayment = await CallRequest.collection.findOne({
       razorpayPaymentId: razorpay_payment_id.trim(),
       _id: { $ne: new mongoose.Types.ObjectId(String(callRequest._id)) },
@@ -210,7 +216,6 @@ exports.verifyPayment = async (req, res, next) => {
       });
     }
 
-    // Idempotent check if Razorpay webhook already marked it paid
     if (callRequest.paymentStatus === 'paid') {
       return res.status(200).json({
         success: true,
@@ -226,7 +231,7 @@ exports.verifyPayment = async (req, res, next) => {
 
     await callRequest.save();
 
-    const populatedRequest = await CallRequest.findById(requestId)
+ const populatedRequest = await CallRequest.findById(requestId)
       .populate('requester', 'name email')
       .populate('recipient', 'name email');
 
@@ -243,28 +248,39 @@ exports.verifyPayment = async (req, res, next) => {
       });
 
       const durationMins = populatedRequest.durationMinutes || 30;
+      const learnerName = populatedRequest.requester.name;
+      const mentorName = populatedRequest.recipient.name;
 
-      const expertMessage = `Hello ${populatedRequest.recipient.name},\n\nGreat news! ${populatedRequest.requester.name} has completed the payment of ₹${populatedRequest.amount} for your ${durationMins}-minute 1:1 session.\n\nSession Topic: ${populatedRequest.topic}\nScheduled Time: ${formattedISTTime} (IST)\n\n🎥 Your in-app video room will unlock 5 minutes before the session starts inside the YB Connect app (Bookings tab).\n\nThank you for mentoring on YB Connect!`;
+      const learnerReceiptMessage = `Hi ${learnerName},\n\nPayment Successful! Your ${durationMins}-minute 1:1 session is confirmed.\n\nReceipt Details:\n- Amount Paid: ₹${populatedRequest.amount}\n- Mentor: ${mentorName}\n- Duration: ${durationMins} Minutes\n- Session Time: ${formattedISTTime} (IST)\n- Transaction ID: ${razorpay_payment_id}\n\n🎥 Your in-app video call button will unlock 5 minutes before the session starts inside the YB Connect app (Bookings tab).\n\nThank you for using YB Connect!`;
 
-      const studentMessage = `Hi ${populatedRequest.requester.name},\n\nPayment Successful! Your ${durationMins}-minute 1:1 session is confirmed.\n\nReceipt Details:\n- Amount Paid: ₹${populatedRequest.amount}\n- Mentor: ${populatedRequest.recipient.name}\n- Duration: ${durationMins} Minutes\n- Session Time: ${formattedISTTime} (IST)\n- Transaction ID: ${razorpay_payment_id}\n\n🎥 Your in-app video call button will unlock 5 minutes before the session starts inside the YB Connect app (Bookings tab).\n\nThank you for using YB Connect!`;
+      const mentorPaidMessage = `Hello ${mentorName},\n\nGreat news! Learner ${learnerName} has paid ₹${populatedRequest.amount} and confirmed your ${durationMins}-minute 1:1 session.\n\nBooking Details:\n- Learner: ${learnerName}\n- Session Topic: ${populatedRequest.topic}\n- Amount Paid: ₹${populatedRequest.amount}\n- Duration: ${durationMins} Minutes\n- Scheduled Time: ${formattedISTTime} (IST)\n\n🎥 Your in-app video room will unlock 5 minutes before the session starts inside the YB Connect app (Bookings tab).\n\nThank you for mentoring on YB Connect!`;
 
-      await Promise.all([
-        sendEmail({
-          email: populatedRequest.recipient.email,
-          subject: '💰 Booking Confirmed - Payment Received!',
-          message: expertMessage,
-        }),
-        sendEmail({
-          email: populatedRequest.requester.email,
-          subject: '🧾 Booking Confirmed & Payment Receipt',
-          message: studentMessage,
-        }),
-        sendPushNotification(
-          populatedRequest.recipient._id,
-          '💰 Payment Received! Session Confirmed 🎉',
-          `${populatedRequest.requester.name} paid ₹${populatedRequest.amount} for your ${durationMins}m session on ${formattedISTTime}.`
-        ),
-      ]);
+      await Promise.all(
+        [
+          // 1. Always send Learner Payment Receipt Email (Critical)
+          populatedRequest.requester.email &&
+            sendEmail({
+              email: populatedRequest.requester.email,
+              priority: 'critical',
+              subject: '🧾 Booking Confirmed & Payment Receipt',
+              message: learnerReceiptMessage,
+            }),
+          // 2. Always send Mentor Payment Confirmation Email (Critical — never skipped)
+          populatedRequest.recipient.email &&
+            sendEmail({
+              email: populatedRequest.recipient.email,
+              priority: 'critical',
+              subject: `💰 Learner Paid ₹${populatedRequest.amount} - Session Confirmed!`,
+              message: mentorPaidMessage,
+            }),
+          // 3. Always send Mentor Push Notification
+          sendPushNotification(
+            populatedRequest.recipient._id,
+            '💰 Learner Paid! Session Confirmed 🎉',
+            `Learner ${learnerName} paid ₹${populatedRequest.amount} for your ${durationMins}m session on ${formattedISTTime}.`
+          ),
+        ].filter(Boolean)
+      );
     } catch (emailErr) {
       console.error('Notification error after successful payment:', emailErr.message);
     }
@@ -349,7 +365,6 @@ exports.releaseEscrow = async (req, res, next) => {
     const isAdmin = req.user.role === 'admin';
     const isPayingStudent = callRequest.requester.toString() === userIdStr;
 
-    // Mentors cannot manually release escrow to themselves
     if (!isAdmin && !isPayingStudent) {
       return res.status(403).json({
         success: false,
@@ -475,7 +490,6 @@ exports.requestPayout = async (req, res) => {
       });
     }
 
-    // Fetch completed paid/payout_ready sessions for this mentor
     const candidateSessions = await CallRequest.collection
       .find(
         {
@@ -487,7 +501,6 @@ exports.requestPayout = async (req, res) => {
       )
       .toArray();
 
-    // Filter out any session without payment proof or marked as expert_no_show
     const readySessions = candidateSessions.filter((call) => {
       const hasValidPayment =
         Boolean(call.razorpayPaymentId) || call.paymentStatus === 'payout_ready';

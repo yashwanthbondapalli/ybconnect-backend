@@ -14,10 +14,14 @@ const mongoose = require('mongoose');
 const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
+let compression = null;
+try {
+  compression = require('compression');
+} catch (e) {}
+
 const connectDB = require('./src/config/db');
 const errorHandler = require('./src/middlewares/errorHandler');
 
-// Ensure Mongoose does not corrupt internal controller operators ($ne, $in, $gte)
 mongoose.set('sanitizeFilter', false);
 
 // Route Imports
@@ -42,8 +46,16 @@ app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use(helmet());
 
-// 🛡️ ANDROID APP LINKS VERIFICATION (/.well-known/assetlinks.json)
-// Allows Google Play & Android 15/16 to verify https://ybconnect.in deep links
+// Ultra-lightweight health routes ABOVE rate-limit & body parsers (Saves Render 5 GB bandwidth on UptimeRobot pings)
+app.get('/health', (req, res) => res.status(200).send('ok'));
+app.get('/api/v1/health', (req, res) => res.status(200).send('ok'));
+
+// Gzip-compress all JSON responses (Cuts Render egress bandwidth by 70-85%)
+if (compression) {
+  app.use(compression({ threshold: 512 }));
+}
+
+// Android App Links Verification (/.well-known/assetlinks.json)
 app.get('/.well-known/assetlinks.json', (req, res) => {
   const fingerprints = [
     process.env.ANDROID_SHA256_FINGERPRINT,
@@ -61,7 +73,6 @@ app.get('/.well-known/assetlinks.json', (req, res) => {
           fingerprints.length > 0
             ? fingerprints
             : [
-                // AddANDROID_SHA256_FINGERPRINT in Render Environment Variables
                 '00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00',
               ],
       },
@@ -83,7 +94,6 @@ app.use('/api/', apiLimiter);
 
 app.use(cors({ origin: '*' }));
 
-
 // Parse JSON with a strict 1MB limit and preserve rawBody for webhook HMAC verification
 app.use(
   express.json({
@@ -104,7 +114,7 @@ app.use(
 
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
-// 🛡️ GLOBAL NOSQL INJECTION & PROTOTYPE POLLUTION SANITIZER
+// Global NoSQL Injection & Prototype Pollution Sanitizer
 const sanitizeObjectInPlace = (obj) => {
   if (!obj || typeof obj !== 'object') return;
   for (const key of Object.keys(obj)) {
@@ -133,11 +143,6 @@ app.use((req, res, next) => {
 connectDB();
 require('./src/utils/scheduler.js');
 
-// Health Check Route
-app.use('/api/v1/health', (req, res) => {
-  res.status(200).json({ success: true, message: 'BacktoBase API is operational.' });
-});
-
 // Mount API Routes
 app.use('/api/v1', dashboardRoutes);
 app.use('/api/v1/auth', authRoutes);
@@ -149,16 +154,15 @@ app.use('/api/v1/resume-reviewer', reviewerRoutes);
 app.use('/api/v1/requests', requestRoutes);
 app.use('/api/v1/reports', reportRoutes);
 app.use('/api/v1/payments', paymentRoutes);
-app.use('/api/v1/payment', paymentRoutes); // Alias so both /payment and /payments work
+app.use('/api/v1/payment', paymentRoutes);
 app.use('/api/v1/livekit', livekitRoutes);
 app.use('/api/v1/organizations', organizationRoutes);
 app.use('/api/v1/zoom', zoomRoutes);
 app.use('/api/v1/profile-reports', profileReportRoutes);
 
-// Global Error Handler (Mounted AFTER all routes)
+// Global Error Handler
 app.use(errorHandler);
 
-// Prevent MongoDB quota/network hiccups in background jobs from crashing the Node process
 process.on('unhandledRejection', (reason) => {
   console.error('⚠️ Unhandled Promise Rejection:', reason?.message || reason);
 });

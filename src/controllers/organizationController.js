@@ -94,7 +94,10 @@ const generateUniqueOrgSlug = async (rawName) => {
 
   let candidate = base;
   let counter = 1;
-  while (await Organization.exists({ slug: candidate })) {
+while (
+    (await Organization.exists({ slug: candidate })) ||
+    (await User.exists({ slug: candidate }))
+  ) {
     candidate = `${base}-${counter}`;
     counter++;
   }

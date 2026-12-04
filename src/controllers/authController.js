@@ -13,7 +13,8 @@ const {
 const sendEmail = require('../utils/emailHelper');
 const generateUniqueSlug = require('../utils/generateSlug');
 
-// --- STRICT INPUT SANITIZERS (Blocks NoSQL Injection & Type Confusion) ---
+const OTP_COOLDOWN_MS = 60 * 1000; // 60 seconds between OTP emails per address
+
 const sanitizeEmail = (rawEmail) => {
   if (typeof rawEmail !== 'string') return '';
   const clean = rawEmail.toLowerCase().trim();
@@ -35,6 +36,16 @@ const isValidPassword = (rawPassword) => {
     rawPassword.length >= 6 &&
     rawPassword.length <= 128
   );
+};
+
+const getOtpCooldownRemainingSec = async (email) => {
+  const recentOtp = await OTP.findOne({ email }).sort({ createdAt: -1 }).lean();
+  if (!recentOtp?.createdAt) return 0;
+  const elapsedMs = Date.now() - new Date(recentOtp.createdAt).getTime();
+  if (elapsedMs < OTP_COOLDOWN_MS) {
+    return Math.ceil((OTP_COOLDOWN_MS - elapsedMs) / 1000);
+  }
+  return 0;
 };
 
 // 1. LOGIN USER
@@ -120,7 +131,6 @@ exports.refreshToken = async (req, res) => {
       });
     }
 
-    // Revoke refresh tokens issued BEFORE a password change or reset
     if (user.passwordChangedAt) {
       const changedTimestamp = Math.floor(
         user.passwordChangedAt.getTime() / 1000
@@ -159,7 +169,6 @@ exports.updatePushToken = async (req, res, next) => {
     }
 
     if (token) {
-      // Detach this device's push token from any previous user account on the same phone
       await User.updateMany(
         { expoPushToken: token, _id: { $ne: req.user.id } },
         { $set: { expoPushToken: null } }
@@ -236,7 +245,7 @@ exports.updatePassword = async (req, res, next) => {
     }
 
     user.password = newPassword;
-    await user.save(); // UserSchema pre('save') hashes password & updates passwordChangedAt
+    await user.save();
 
     res.status(200).json({
       success: true,
@@ -266,7 +275,7 @@ exports.getMe = async (req, res, next) => {
   }
 };
 
-// 7. SEND REGISTRATION / EMAIL CHANGE OTP
+// 7. SEND REGISTRATION / EMAIL CHANGE OTP (With 60s Per-Email Cooldown)
 exports.sendEmailOtp = async (req, res, next) => {
   try {
     const email = sanitizeEmail(req.body?.email);
@@ -277,11 +286,19 @@ exports.sendEmailOtp = async (req, res, next) => {
       });
     }
 
-    const existingUser = await User.findOne({ email });
+    const existingUser = await User.findOne({ email }).lean();
     if (existingUser) {
       return res.status(400).json({
         success: false,
         error: 'This email is already registered.',
+      });
+    }
+
+    const waitSec = await getOtpCooldownRemainingSec(email);
+    if (waitSec > 0) {
+      return res.status(429).json({
+        success: false,
+        error: `Please wait ${waitSec} seconds before requesting another OTP.`,
       });
     }
 
@@ -292,6 +309,7 @@ exports.sendEmailOtp = async (req, res, next) => {
 
     await sendEmail({
       email,
+      priority: 'critical',
       subject: 'YB Connect - Verify your Email',
       message: `Your YB Connect verification code is: ${otp}\n\nThis code expires in 10 minutes. Do not share this code with anyone.`,
     });
@@ -343,8 +361,7 @@ exports.registerUser = async (req, res, next) => {
       });
     }
 
-    // Strict string-only query (immune to NoSQL operator injection)
-   const validOtp = await OTP.verifyAndConsume(email, otp);
+    const validOtp = await OTP.verifyAndConsume(email, otp);
     if (!validOtp) {
       return res.status(400).json({
         success: false,
@@ -370,7 +387,6 @@ exports.registerUser = async (req, res, next) => {
 
     const uniqueSlug = await generateUniqueSlug(name);
 
-    // Explicitly set role: 'user' so nobody can self-register as 'admin'
     const user = await User.create({
       name,
       email,
@@ -398,7 +414,7 @@ exports.registerUser = async (req, res, next) => {
   }
 };
 
-// 9. UPDATE USER EMAIL (WITH OTP VERIFICATION)
+// 9. UPDATE USER EMAIL (Fixed to use OTP.verifyAndConsume consistently)
 exports.updateUserEmail = async (req, res) => {
   try {
     const newEmail = sanitizeEmail(req.body?.newEmail);
@@ -412,7 +428,7 @@ exports.updateUserEmail = async (req, res) => {
       });
     }
 
-    const emailExists = await User.findOne({ email: newEmail });
+    const emailExists = await User.findOne({ email: newEmail }).lean();
     if (emailExists) {
       return res.status(400).json({
         success: false,
@@ -420,7 +436,7 @@ exports.updateUserEmail = async (req, res) => {
       });
     }
 
-    const validOtp = await OTP.findOne({ email: newEmail, otp });
+    const validOtp = await OTP.verifyAndConsume(newEmail, otp);
     if (!validOtp) {
       return res.status(400).json({
         success: false,
@@ -443,7 +459,7 @@ exports.updateUserEmail = async (req, res) => {
   }
 };
 
-// 10. SEND PASSWORD RESET OTP
+// 10. SEND PASSWORD RESET OTP (With 60s Per-Email Cooldown)
 exports.sendPasswordResetOtp = async (req, res) => {
   try {
     const email = sanitizeEmail(req.body?.email);
@@ -454,7 +470,7 @@ exports.sendPasswordResetOtp = async (req, res) => {
       });
     }
 
-    const userExists = await User.findOne({ email });
+    const userExists = await User.findOne({ email }).lean();
     if (!userExists || userExists.isDeleted) {
       return res.status(404).json({
         success: false,
@@ -462,9 +478,16 @@ exports.sendPasswordResetOtp = async (req, res) => {
       });
     }
 
+    const waitSec = await getOtpCooldownRemainingSec(email);
+    if (waitSec > 0) {
+      return res.status(429).json({
+        success: false,
+        error: `Please wait ${waitSec} seconds before requesting another OTP.`,
+      });
+    }
+
     const generatedOtp = crypto.randomInt(100000, 999999).toString();
 
-    // Wipe any previous reset OTPs for this email so old codes cannot be used
     await OTP.deleteMany({ email });
     await OTP.create({
       email,
@@ -474,6 +497,7 @@ exports.sendPasswordResetOtp = async (req, res) => {
 
     await sendEmail({
       email,
+      priority: 'critical',
       subject: 'YB Connect - Password Reset Code',
       message: `Your password reset OTP is: ${generatedOtp}\n\nThis code expires in 10 minutes. If you did not request this, please ignore this email.`,
     });
@@ -512,8 +536,7 @@ exports.resetPasswordWithOtp = async (req, res) => {
       });
     }
 
-    // Strict string-only query (immune to NoSQL operator injection)
-   const validOtp = await OTP.verifyAndConsume(email, otp);
+    const validOtp = await OTP.verifyAndConsume(email, otp);
     if (!validOtp) {
       return res.status(400).json({
         success: false,
@@ -530,15 +553,14 @@ exports.resetPasswordWithOtp = async (req, res) => {
     }
 
     user.password = newPassword;
-    // UserSchema.pre('save') hashes the new password AND updates passwordChangedAt,
-    // which immediately revokes all existing access & refresh tokens!
     await user.save();
 
     await OTP.deleteMany({ email });
 
     res.status(200).json({
       success: true,
-      message: 'Password has been securely reset. Please log in with your new password.',
+      message:
+        'Password has been securely reset. Please log in with your new password.',
     });
   } catch (error) {
     console.error('OTP Reset Error:', error);
@@ -549,7 +571,7 @@ exports.resetPasswordWithOtp = async (req, res) => {
   }
 };
 
-// 12. DELETE ACCOUNT (Protected Against Leaving Active Paid Escrow Sessions Hanging)
+// 12. DELETE ACCOUNT
 exports.deleteAccount = async (req, res, next) => {
   try {
     const reason =
@@ -562,7 +584,6 @@ exports.deleteAccount = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
 
-    // Safety Check: Prevent deleting an account while a paid upcoming session is still pending completion
     const activePaidSession = await CallRequest.findOne({
       $or: [{ requester: req.user.id }, { recipient: req.user.id }],
       status: 'accepted',
@@ -585,7 +606,6 @@ exports.deleteAccount = async (req, res, next) => {
       reasonForLeaving: reason,
     });
 
-    // Cancel any unpaid pending requests involving this user
     await CallRequest.updateMany(
       {
         $or: [{ requester: req.user.id }, { recipient: req.user.id }],
