@@ -63,6 +63,175 @@ const fetchApprovedOrgsForUser = async (userId) => {
   }
 };
 
+const EMPTY_MENTOR_STATS = {
+  completedCalls: 0,
+  showedUpCalls: 0,
+  noShowCalls: 0,
+  showUpRate: 0,
+  averageRating: 0,
+  totalReviews: 0,
+  ratingBreakdown: { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 },
+};
+
+const fetchMentorCallStats = async (userId) => {
+  if (!userId || !mongoose.Types.ObjectId.isValid(String(userId))) {
+    return { ...EMPTY_MENTOR_STATS, ratingBreakdown: { ...EMPTY_MENTOR_STATS.ratingBreakdown } };
+  }
+
+  try {
+    const recipientId = new mongoose.Types.ObjectId(String(userId));
+    const [result] = await CallRequest.collection
+      .aggregate([
+        { $match: { recipient: recipientId } },
+        {
+          $project: {
+            isCompleted: {
+              $or: [
+                { $eq: ['$status', 'completed'] },
+                { $eq: ['$videoSession.status', 'completed'] },
+                { $eq: ['$zoomMeeting.status', 'completed'] },
+              ],
+            },
+            isExpertNoShow: {
+              $or: [
+                { $in: ['$videoSession.status', ['expert_no_show', 'both_no_show']] },
+                { $eq: ['$zoomMeeting.status', 'expert_no_show'] },
+              ],
+            },
+            didExpertShowUp: {
+              $or: [
+                { $ne: [{ $ifNull: ['$videoSession.expertJoinedAt', null] }, null] },
+                { $ne: [{ $ifNull: ['$zoomMeeting.expertJoinedAt', null] }, null] },
+                { $eq: ['$status', 'completed'] },
+                { $eq: ['$videoSession.status', 'completed'] },
+                { $eq: ['$videoSession.status', 'student_no_show'] },
+                { $eq: ['$zoomMeeting.status', 'completed'] },
+                { $eq: ['$zoomMeeting.status', 'student_no_show'] },
+              ],
+            },
+            resolvedRating: {
+              $ifNull: ['$review.rating', '$zoomMeeting.review.rating'],
+            },
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            completedCalls: { $sum: { $cond: ['$isCompleted', 1, 0] } },
+            showedUpCalls: {
+              $sum: {
+                $cond: [
+                  { $and: ['$didExpertShowUp', { $not: ['$isExpertNoShow'] }] },
+                  1,
+                  0,
+                ],
+              },
+            },
+            noShowCalls: { $sum: { $cond: ['$isExpertNoShow', 1, 0] } },
+            ratingSum: {
+              $sum: {
+                $cond: [{ $gt: ['$resolvedRating', 0] }, '$resolvedRating', 0],
+              },
+            },
+            totalReviews: {
+              $sum: { $cond: [{ $gt: ['$resolvedRating', 0] }, 1, 0] },
+            },
+            star5: { $sum: { $cond: [{ $gte: ['$resolvedRating', 4.5] }, 1, 0] } },
+            star4: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $gte: ['$resolvedRating', 3.5] },
+                      { $lt: ['$resolvedRating', 4.5] },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+            star3: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $gte: ['$resolvedRating', 2.5] },
+                      { $lt: ['$resolvedRating', 3.5] },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+            star2: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $gte: ['$resolvedRating', 1.5] },
+                      { $lt: ['$resolvedRating', 2.5] },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+            star1: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $gt: ['$resolvedRating', 0] },
+                      { $lt: ['$resolvedRating', 1.5] },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ])
+      .toArray();
+
+    if (!result) {
+      return { ...EMPTY_MENTOR_STATS, ratingBreakdown: { ...EMPTY_MENTOR_STATS.ratingBreakdown } };
+    }
+
+    const totalReviews = Number(result.totalReviews) || 0;
+    const averageRating =
+      totalReviews > 0 ? Number((result.ratingSum / totalReviews).toFixed(1)) : 0;
+    const showedUpCalls = Number(result.showedUpCalls) || 0;
+    const noShowCalls = Number(result.noShowCalls) || 0;
+    const attendanceDenom = showedUpCalls + noShowCalls;
+    const showUpRate =
+      attendanceDenom > 0 ? Math.round((showedUpCalls / attendanceDenom) * 100) : 0;
+
+    return {
+      completedCalls: Number(result.completedCalls) || 0,
+      showedUpCalls,
+      noShowCalls,
+      showUpRate,
+      averageRating,
+      totalReviews,
+      ratingBreakdown: {
+        5: Number(result.star5) || 0,
+        4: Number(result.star4) || 0,
+        3: Number(result.star3) || 0,
+        2: Number(result.star2) || 0,
+        1: Number(result.star1) || 0,
+      },
+    };
+  } catch (err) {
+    console.error('⚠️ fetchMentorCallStats warning:', err.message);
+    return { ...EMPTY_MENTOR_STATS, ratingBreakdown: { ...EMPTY_MENTOR_STATS.ratingBreakdown } };
+  }
+};
+
 const escapeRegex = (str) => {
   if (typeof str !== 'string') return '';
   return str.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -266,13 +435,17 @@ exports.getCurrentUserProfile = async (req, res, next) => {
       );
     }
 
-    const ownedOrganizations = await fetchApprovedOrgsForUser(req.user.id);
+  const [ownedOrganizations, mentorStats] = await Promise.all([
+      fetchApprovedOrgsForUser(req.user.id),
+      profile.role === 'expert' ? fetchMentorCallStats(req.user.id) : Promise.resolve(null),
+    ]);
 
     res.status(200).json({
       success: true,
       data: {
         ...profile.toJSON(),
         ownedOrganizations,
+        ...(mentorStats ? { mentorStats } : {}),
       },
     });
   } catch (error) {
@@ -1181,13 +1354,19 @@ exports.getProfileByUserId = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Profile not found for this user' });
     }
 
-    const ownedOrganizations = await fetchApprovedOrgsForUser(req.params.userId);
+   const [ownedOrganizations, mentorStats] = await Promise.all([
+      fetchApprovedOrgsForUser(req.params.userId),
+      profile.role === 'expert'
+        ? fetchMentorCallStats(req.params.userId)
+        : Promise.resolve(null),
+    ]);
 
     res.status(200).json({
       success: true,
       data: {
         ...profile.toJSON(),
         ownedOrganizations,
+        ...(mentorStats ? { mentorStats } : {}),
       },
     });
   } catch (error) {
@@ -1228,11 +1407,15 @@ exports.getProfileBySlug = async (req, res) => {
       });
     }
 
+  const mentorStats =
+      profile.role === 'expert' ? await fetchMentorCallStats(user._id) : null;
+
     res.status(200).json({
       success: true,
       data: {
         ...profile.toJSON(),
         ownedOrganizations,
+        ...(mentorStats ? { mentorStats } : {}),
       },
     });
   } catch (error) {
@@ -1262,14 +1445,18 @@ exports.getProfileByAnyId = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Profile not found' });
     }
 
-    const ownerUserId = profile.user?._id || profile.user;
-    const ownedOrganizations = await fetchApprovedOrgsForUser(ownerUserId);
+   const ownerUserId = profile.user?._id || profile.user;
+    const [ownedOrganizations, mentorStats] = await Promise.all([
+      fetchApprovedOrgsForUser(ownerUserId),
+      profile.role === 'expert' ? fetchMentorCallStats(ownerUserId) : Promise.resolve(null),
+    ]);
 
     res.status(200).json({
       success: true,
       data: {
         ...profile.toJSON(),
         ownedOrganizations,
+        ...(mentorStats ? { mentorStats } : {}),
       },
     });
   } catch (error) {
@@ -1364,57 +1551,108 @@ exports.getStudentTalent = async (req, res) => {
   }
 };
 
-// @desc    Auto-save just the profile picture
+// @desc    Auto-save or instantly delete profile picture and/or cover image
 // @route   PATCH /api/v1/profile/image
 exports.updateProfileImage = async (req, res) => {
   try {
-    const { profileImage } = req.body;
-    if (
-      typeof profileImage !== 'string' ||
-      !profileImage.trim().startsWith('https://')
-    ) {
+    const { profileImage, coverImage } = req.body || {};
+    const updates = {};
+
+    if (profileImage !== undefined) {
+      if (typeof profileImage !== 'string') {
+        return res.status(400).json({
+          success: false,
+          error: 'Profile image must be a string.',
+        });
+      }
+      const cleanAvatar = profileImage.trim();
+      const isReset =
+        cleanAvatar === '' ||
+        cleanAvatar === 'default-avatar.png' ||
+        cleanAvatar === 'default_image.png';
+
+      if (!isReset && !cleanAvatar.startsWith('https://')) {
+        return res.status(400).json({
+          success: false,
+          error: 'A valid HTTPS profile image URL is required.',
+        });
+      }
+      updates.profileImage = isReset ? 'default-avatar.png' : cleanAvatar.slice(0, 500);
+    }
+
+    if (coverImage !== undefined) {
+      if (typeof coverImage !== 'string') {
+        return res.status(400).json({
+          success: false,
+          error: 'Cover image must be a string.',
+        });
+      }
+      const cleanCover = coverImage.trim();
+      if (cleanCover !== '' && !cleanCover.startsWith('https://')) {
+        return res.status(400).json({
+          success: false,
+          error: 'A valid HTTPS cover image URL is required.',
+        });
+      }
+      updates.coverImage = cleanCover.slice(0, 500);
+    }
+
+    if (Object.keys(updates).length === 0) {
       return res.status(400).json({
         success: false,
-        error: 'A valid HTTPS image URL is required.',
+        error: 'Provide profileImage or coverImage to update or delete.',
       });
     }
 
-    const cleanImageUrl = profileImage.trim().slice(0, 500);
-    const existingProfile = await Profile.findOne({ user: req.user.id }).select('profileImage');
+    const existingProfile = await Profile.findOne({ user: req.user.id }).select(
+      'profileImage coverImage'
+    );
 
     const profile = await Profile.findOneAndUpdate(
       { user: req.user.id },
       {
-        $set: { profileImage: cleanImageUrl },
+        $set: updates,
         $setOnInsert: { role: 'student' },
       },
       { new: true, upsert: true, setDefaultsOnInsert: true }
     );
 
-    if (existingProfile?.profileImage) {
-      const oldPubId = extractCloudinaryPublicId(existingProfile.profileImage);
-      const newPubId = extractCloudinaryPublicId(cleanImageUrl);
-      if (oldPubId && oldPubId !== newPubId) {
-        await destroyCloudinaryAsset(oldPubId);
+    // Destroy old Cloudinary profile photo if replaced or deleted
+    if (updates.profileImage !== undefined && existingProfile?.profileImage) {
+      const oldAvatarPubId = extractCloudinaryPublicId(existingProfile.profileImage);
+      const newAvatarPubId = extractCloudinaryPublicId(updates.profileImage);
+      if (oldAvatarPubId && oldAvatarPubId !== newAvatarPubId) {
+        await destroyCloudinaryAsset(oldAvatarPubId);
       }
     }
 
-    try {
-      await Idea.updateMany(
-        { authorId: req.user.id },
-        { $set: { profileImage: profile.profileImage } }
-      );
-    } catch (syncError) {
-      console.error('Failed to sync past ideas:', syncError);
+    // Destroy old Cloudinary cover photo if replaced or deleted
+    if (updates.coverImage !== undefined && existingProfile?.coverImage) {
+      const oldCoverPubId = extractCloudinaryPublicId(existingProfile.coverImage);
+      const newCoverPubId = extractCloudinaryPublicId(updates.coverImage);
+      if (oldCoverPubId && oldCoverPubId !== newCoverPubId) {
+        await destroyCloudinaryAsset(oldCoverPubId);
+      }
+    }
+
+    // Keep IdeaHub author avatar synced even when deleted back to default
+    if (updates.profileImage !== undefined) {
+      try {
+        await Idea.updateMany(
+          { authorId: req.user.id },
+          { $set: { profileImage: profile.profileImage } }
+        );
+      } catch (syncError) {
+        console.error('Failed to sync past ideas:', syncError);
+      }
     }
 
     res.status(200).json({ success: true, data: profile });
   } catch (error) {
-    console.error('Image Auto-Save Error:', error);
-    res.status(500).json({ success: false, error: 'Failed to auto-save image' });
+    console.error('Image Auto-Save / Delete Error:', error);
+    res.status(500).json({ success: false, error: 'Failed to update image' });
   }
 };
-
 // @desc    Generate a secure Cloudinary signed upload signature (Supports profile, cover & portfolio)
 // @route   GET /api/v1/profile/upload-signature?type=profile|cover|portfolio&existingUrl=...
 exports.getUploadSignature = async (req, res) => {

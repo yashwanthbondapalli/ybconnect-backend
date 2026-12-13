@@ -9,9 +9,7 @@ const sendPushNotification = require('./pushHelper');
 const { evaluateSessionState } = require('./livekitHelper');
 const livekitController = require('../controllers/livekitController');
 
-const hasValidPushToken = (userObj) =>
-  typeof userObj?.expoPushToken === 'string' &&
-  userObj.expoPushToken.startsWith('ExponentPushToken');
+
 
 // Fallback messages used ONLY if you have no active PushCampaign documents in MongoDB
 const FALLBACK_CAMPAIGNS = {
@@ -257,14 +255,15 @@ cron.schedule('*/2 * * * *', async () => {
 
       if (!lockResult.modifiedCount) continue;
 
-      const session = await CallRequest.findById(item._id)
-        .populate('requester', 'name email expoPushToken')
-        .populate('recipient', 'name email expoPushToken');
+    const session = await CallRequest.findById(item._id)
+        .populate('requester', 'name')
+        .populate('recipient', 'name');
 
       if (!session || !session.requester || !session.recipient) continue;
 
       const durationMins = session.durationMinutes || 30;
 
+      // Push notifications only (no 5-minute reminder emails)
       await Promise.all([
         sendPushNotification(
           session.recipient._id,
@@ -277,34 +276,6 @@ cron.schedule('*/2 * * * *', async () => {
           `Your ${durationMins}m call with ${session.recipient.name} is unlocked! Tap Bookings to join.`
         ),
       ]).catch(() => {});
-
-      const emailTasks = [];
-      if (session.recipient.email && !hasValidPushToken(session.recipient)) {
-        emailTasks.push(
-          sendEmail({
-            email: session.recipient.email,
-            priority: 'normal',
-            subject: '🚨 Your YB Connect Session Starts in 5 Minutes!',
-            message: `Hi ${session.recipient.name},\n\nYour ${durationMins}-minute 1:1 session ("${session.topic}") with learner ${session.requester.name} starts in 5 minutes.\n\nOpen YB Connect -> Bookings -> Start Video Call.`,
-          })
-        );
-      }
-      if (session.requester.email && !hasValidPushToken(session.requester)) {
-        emailTasks.push(
-          sendEmail({
-            email: session.requester.email,
-            priority: 'normal',
-            subject: '🚨 Your YB Connect Session Starts in 5 Minutes!',
-            message: `Hi ${session.requester.name},\n\nYour ${durationMins}-minute 1:1 session ("${session.topic}") with ${session.recipient.name} starts in 5 minutes.\n\nOpen YB Connect -> Bookings -> Join Video Call.`,
-          })
-        );
-      }
-
-      if (emailTasks.length > 0) {
-        await Promise.all(emailTasks).catch((err) => {
-          console.error(`Reminder email error (${session._id}):`, err.message);
-        });
-      }
     }
   } catch (error) {
     console.error('❌ 5-Min Reminder Cron Error:', error.message);

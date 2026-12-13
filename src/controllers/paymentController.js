@@ -273,11 +273,17 @@ exports.verifyPayment = async (req, res, next) => {
               subject: `💰 Learner Paid ₹${populatedRequest.amount} - Session Confirmed!`,
               message: mentorPaidMessage,
             }),
-          // 3. Always send Mentor Push Notification
+         // 3. Always send Mentor Push Notification
           sendPushNotification(
             populatedRequest.recipient._id,
             '💰 Learner Paid! Session Confirmed 🎉',
             `Learner ${learnerName} paid ₹${populatedRequest.amount} for your ${durationMins}m session on ${formattedISTTime}.`
+          ),
+          // 4. Always send Learner Confirmation Push Notification
+          sendPushNotification(
+            populatedRequest.requester._id,
+            '✅ Booking Confirmed!',
+            `Payment of ₹${populatedRequest.amount} received. Your ${durationMins}m session with ${mentorName} is set for ${formattedISTTime}.`
           ),
         ].filter(Boolean)
       );

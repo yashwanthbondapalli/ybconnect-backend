@@ -18,9 +18,7 @@ const DEFAULT_FLOOR_BY_DURATION = {
 const NUDGE_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes between nudges
 const nudgeCooldownMap = new Map();
 
-const hasValidPushToken = (userObj) =>
-  typeof userObj?.expoPushToken === 'string' &&
-  userObj.expoPushToken.startsWith('ExponentPushToken');
+
 
 const formatIST = (dateInput) => {
   if (!dateInput) return 'TBD';
@@ -185,33 +183,18 @@ exports.createInstantHold = async (req, res, next) => {
     ensureBookingVideoSession(callRequest);
     await callRequest.save();
 
-    const populated = await CallRequest.findById(callRequest._id)
-      .populate('requester', 'name email')
-      .populate('recipient', 'name email expoPushToken');
+const populated = await CallRequest.findById(callRequest._id)
+      .populate('requester', 'name')
+      .populate('recipient', 'name');
 
-    // Push-first; fallback to email only if Mentor lacks an active push token
+    // Push notification only (no email on unpaid call request)
     try {
       const istString = formatIST(slotStartMs);
-      const notifyTasks = [
-        sendPushNotification(
-          recipientId,
-          '📩 New Session Request!',
-          `${populated.requester.name} requested a ${requestedDuration}m call (₹${amount}) on ${istString}. Tap to Accept or Decline!`
-        ),
-      ];
-
-      if (populated.recipient?.email && !hasValidPushToken(populated.recipient)) {
-        notifyTasks.push(
-          sendEmail({
-            email: populated.recipient.email,
-            priority: 'normal',
-            subject: `📩 New Booking Request from ${populated.requester.name}`,
-            message: `Hi ${populated.recipient.name},\n\n${populated.requester.name} has requested a 1:1 mentorship session with you!\n\nDetails:\n- Topic: ${populated.topic}\n- Message: ${populated.message || 'N/A'}\n- Package: ${requestedDuration} Minutes (₹${amount})\n- Requested Time: ${istString} (IST)\n\nOpen YB Connect -> Bookings -> Accept or Decline.`,
-          })
-        );
-      }
-
-      await Promise.all(notifyTasks);
+      await sendPushNotification(
+        recipientId,
+        '📩 New Session Request!',
+        `${populated.requester.name} requested a ${requestedDuration}m call (₹${amount}) on ${istString}. Tap to Accept or Decline!`
+      );
     } catch (notifyErr) {
       console.error('Failed to send new request notification:', notifyErr.message);
     }
@@ -483,54 +466,27 @@ exports.updateRequestStatus = async (req, res, next) => {
       .populate('requester', 'name email slug profileImage expoPushToken')
       .populate('recipient', 'name email slug profileImage expoPushToken');
 
-    // 3. PUSH-FIRST NOTIFICATIONS (Email fallback if no push token; Critical email always for Paid Refund)
+  // 3. PUSH-ONLY NOTIFICATIONS (Email strictly reserved for paid-session refunds)
     try {
       const student = callRequest.requester;
       const expert = callRequest.recipient;
       const istTime = formatIST(callRequest.scheduledAt);
       const dur = callRequest.durationMinutes || 30;
-      const studentHasPush = hasValidPushToken(student);
 
       if (notificationAction === 'mentor_accepted') {
-        const tasks = [
-          sendPushNotification(
-            student._id,
-            '✅ Request Accepted! Complete Payment',
-            `${expert.name} accepted your ${dur}m session for ${istTime}. Tap Bookings to pay ₹${callRequest.amount} and confirm!`
-          ),
-        ];
-        if (student.email && !studentHasPush) {
-          tasks.push(
-            sendEmail({
-              email: student.email,
-              priority: 'normal',
-              subject: `✅ ${expert.name} Accepted Your Session Request!`,
-              message: `Hi ${student.name.split(' ')[0]},\n\n${expert.name} accepted your ${dur}-minute 1:1 session ("${callRequest.topic}") for ${istTime} (IST).\nSession Fee: ₹${callRequest.amount}\n\nOpen YB Connect -> Bookings -> Pay ₹${callRequest.amount} to confirm.`,
-            })
-          );
-        }
-        await Promise.all(tasks);
+        await sendPushNotification(
+          student._id,
+          '✅ Request Accepted! Complete Payment',
+          `${expert.name} accepted your ${dur}m session for ${istTime}. Tap Bookings to pay ₹${callRequest.amount} and confirm!`
+        );
       } else if (notificationAction === 'mentor_rejected') {
-        const tasks = [
-          sendPushNotification(
-            student._id,
-            'Session Request Declined',
-            `${expert.name} is unavailable for "${callRequest.topic}" at that time. No payment was charged.`
-          ),
-        ];
-        if (student.email && !studentHasPush) {
-          tasks.push(
-            sendEmail({
-              email: student.email,
-              priority: 'normal',
-              subject: `Update on your session request with ${expert.name}`,
-              message: `Hi ${student.name.split(' ')[0]},\n\n${expert.name} was unable to accept your session request for "${callRequest.topic}" (${istTime}).\nReason: ${callRequest.cancelReason}\n\nNo payment was charged.`,
-            })
-          );
-        }
-        await Promise.all(tasks);
+        await sendPushNotification(
+          student._id,
+          'Session Request Declined',
+          `${expert.name} is unavailable for "${callRequest.topic}" at that time. No payment was charged.`
+        );
       } else if (notificationAction === 'mentor_cancelled_paid') {
-        // Financial refund -> ALWAYS send Push + Critical Email
+        // Paid session refund -> Push + Critical Refund Receipt Email
         await Promise.all([
           sendPushNotification(
             student._id,
@@ -552,29 +508,15 @@ exports.updateRequestStatus = async (req, res, next) => {
           `${expert.name} cancelled the unpaid session for "${callRequest.topic}".`
         );
       } else if (notificationAction === 'mentor_offer_made') {
-        const tasks = [
-          sendPushNotification(
-            student._id,
-            'Offer Received! 🔔',
-            `${expert.name} sent you an offer of ₹${callRequest.amount} (${dur}m). Tap to review and pick a slot!`
-          ),
-        ];
-        if (student.email && !studentHasPush) {
-          tasks.push(
-            sendEmail({
-              email: student.email,
-              priority: 'normal',
-              subject: `🔔 Action Required: ${expert.name} sent you an offer!`,
-              message: `Hi ${student.name.split(' ')[0]},\n\n${expert.name} reviewed your request and proposed time slots for ₹${callRequest.amount} (${dur} mins).\n\nOpen YB Connect -> Bookings to select a time and pay.`,
-            })
-          );
-        }
-        await Promise.all(tasks);
+        await sendPushNotification(
+          student._id,
+          'Offer Received! 🔔',
+          `${expert.name} sent you an offer of ₹${callRequest.amount} (${dur}m). Tap to review and pick a slot!`
+        );
       }
     } catch (notifyErr) {
       console.error('⚠️ Notification dispatch warning:', notifyErr.message);
     }
-
     res.status(200).json({ success: true, data: callRequest });
   } catch (error) {
     next(error);
@@ -826,21 +768,9 @@ exports.sendNudge = async (req, res, next) => {
     request.nudgesSent = (request.nudgesSent || 0) + 1;
     await request.save();
 
-    try {
+   try {
       await sendPushNotification(receiver._id, 'Video Call Reminder! ⏰', finalNotificationMsg);
     } catch (pushErr) {}
-
-    // Save Brevo quota: send nudge email ONLY if receiver has no active push token
-    if (receiver.email && !hasValidPushToken(receiver)) {
-      try {
-        await sendEmail({
-          email: receiver.email,
-          priority: 'normal',
-          subject: `🔔 Urgent: ${senderFirstName} is waiting in your YB Connect call!`,
-          message: `Hi ${receiver.name.split(' ')[0]},\n\n${finalNotificationMsg}\n\nOpen the YB Connect app and go to your Bookings tab to join the video call.\n\nThank you,\nYour YB Connect Team`,
-        });
-      } catch (emailErr) {}
-    }
 
     res.status(200).json({ success: true, nudgesSent: request.nudgesSent });
   } catch (error) {

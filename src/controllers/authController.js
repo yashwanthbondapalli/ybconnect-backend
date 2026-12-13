@@ -460,7 +460,11 @@ exports.updateUserEmail = async (req, res) => {
 };
 
 // 10. SEND PASSWORD RESET OTP (With 60s Per-Email Cooldown)
+// 10. SEND PASSWORD RESET OTP (With 60s Per-Email Cooldown & Safe Rollback)
 exports.sendPasswordResetOtp = async (req, res) => {
+  let targetEmail = '';
+  let otpSaved = false;
+
   try {
     const email = sanitizeEmail(req.body?.email);
     if (!email) {
@@ -469,12 +473,20 @@ exports.sendPasswordResetOtp = async (req, res) => {
         error: 'Please provide a valid email address.',
       });
     }
+    targetEmail = email;
 
     const userExists = await User.findOne({ email }).lean();
-    if (!userExists || userExists.isDeleted) {
+    if (!userExists || userExists.isDeleted || userExists.accountStatus === 'deleted') {
       return res.status(404).json({
         success: false,
         error: 'No active account found with this email.',
+      });
+    }
+
+    if (userExists.accountStatus === 'suspended') {
+      return res.status(403).json({
+        success: false,
+        error: 'Your account has been suspended. Please contact support.',
       });
     }
 
@@ -486,14 +498,14 @@ exports.sendPasswordResetOtp = async (req, res) => {
       });
     }
 
-    const generatedOtp = crypto.randomInt(100000, 999999).toString();
+    const generatedOtp = crypto.randomInt(100000, 1000000).toString();
 
     await OTP.deleteMany({ email });
     await OTP.create({
       email,
       otp: generatedOtp,
-      createdAt: Date.now(),
     });
+    otpSaved = true;
 
     await sendEmail({
       email,
@@ -508,9 +520,15 @@ exports.sendPasswordResetOtp = async (req, res) => {
     });
   } catch (error) {
     console.error('Reset OTP Error:', error);
+    // Roll back saved OTP if email dispatch failed so user is not locked into 60s cooldown
+    if (otpSaved && targetEmail) {
+      try {
+        await OTP.deleteMany({ email: targetEmail });
+      } catch {}
+    }
     res.status(500).json({
       success: false,
-      error: 'Failed to send reset OTP.',
+      error: 'Unable to send reset email right now. Please try again in a moment.',
     });
   }
 };

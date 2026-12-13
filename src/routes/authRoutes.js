@@ -32,12 +32,25 @@ const authLimiter = rateLimit({
 });
 
 // 2. Strict OTP Dispatch & Verification Limiter (Max 5 attempts per 15 minutes per IP)
-const otpStrictLimiter = rateLimit({
+// 2A. OTP Send Limiter (Per-route bucket; backed by 60s per-email DB cooldown)
+const otpSendLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 5,
+  max: 10,
   message: {
     success: false,
-    error: 'Too many OTP requests or failed attempts. Please wait 15 minutes before trying again.',
+    error: 'Too many OTP requests from this network. Please wait 15 minutes and try again.',
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// 2B. OTP Verify / Reset Limiter (Separate bucket so sending OTP never blocks submitting it)
+const otpVerifyLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 12,
+  message: {
+    success: false,
+    error: 'Too many verification attempts. Please wait 15 minutes before trying again.',
   },
   standardHeaders: true,
   legacyHeaders: false,
@@ -46,19 +59,19 @@ const otpStrictLimiter = rateLimit({
 // Public Auth Routes
 router.post('/login', authLimiter, loginUser);
 router.post('/refresh-token', authLimiter, refreshToken);
-router.post('/register', otpStrictLimiter, registerUser);
+router.post('/register', otpVerifyLimiter, registerUser);
 
-// Public OTP Routes (Strictly Rate-Limited)
-router.post('/send-otp', otpStrictLimiter, sendEmailOtp);
-router.post('/send-reset-otp', otpStrictLimiter, sendPasswordResetOtp);
-router.post('/reset-password-otp', otpStrictLimiter, resetPasswordWithOtp);
+// Public OTP Routes (Separate Send vs Verify Buckets)
+router.post('/send-otp', otpSendLimiter, sendEmailOtp);
+router.post('/send-reset-otp', otpSendLimiter, sendPasswordResetOtp);
+router.post('/reset-password-otp', otpVerifyLimiter, resetPasswordWithOtp);
 
 // Protected Authenticated Routes
 router.get('/me', protect, getMe);
 router.post('/push-token', protect, updatePushToken);
 router.put('/update-profile', protect, updateProfile);
 router.put('/update-password', protect, authLimiter, updatePassword);
-router.put('/update-email', protect, otpStrictLimiter, updateUserEmail);
+router.put('/update-email', protect, otpVerifyLimiter, updateUserEmail);
 router.delete('/delete-account', protect, deleteAccount);
 
 module.exports = router;

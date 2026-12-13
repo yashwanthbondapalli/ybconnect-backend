@@ -26,6 +26,7 @@ async function sendPushNotification(userId, title, body, customData = {}) {
       {
         to: user.expoPushToken,
         sound: 'default',
+        priority: 'high',
         title: String(title || 'YB Connect').slice(0, 100),
         body: String(body || '').slice(0, 300),
         data: { screen: 'AppointmentsScreen', ...customData },
