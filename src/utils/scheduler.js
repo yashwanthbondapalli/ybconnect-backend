@@ -9,7 +9,8 @@ const sendPushNotification = require('./pushHelper');
 const { evaluateSessionState } = require('./livekitHelper');
 const livekitController = require('../controllers/livekitController');
 
-
+// Keep sessions open & joinable for 10 mins past scheduled end (e.g. 7:00-7:10 -> 7:20)
+const SESSION_GRACE_MS = 10 * 60 * 1000;
 
 // Fallback messages used ONLY if you have no active PushCampaign documents in MongoDB
 const FALLBACK_CAMPAIGNS = {
@@ -69,6 +70,7 @@ async function broadcastPushNotification({
           to: token,
           sound: 'default',
           priority: 'high',
+          channelId: 'default',
           title,
           body,
           data: { screen: targetScreen || 'Home' },
@@ -84,7 +86,7 @@ async function broadcastPushNotification({
     const BATCH_SIZE = 100;
     for (let i = 0; i < validPayloads.length; i += BATCH_SIZE) {
       const chunk = validPayloads.slice(i, i + BATCH_SIZE);
-    const res = await axios
+      const res = await axios
         .post('https://exp.host/--/api/v2/push/send', chunk, {
           headers: {
             Accept: 'application/json',
@@ -188,7 +190,7 @@ cron.schedule(
 // cron.schedule('*/2 * * * *', async () => {
 //   try {
 //     const now = new Date();
-
+//
 //     // Atomically lock & deactivate the campaign BEFORE sending so it never double-fires
 //     const instantCampaign = await PushCampaign.findOneAndUpdate(
 //       {
@@ -202,9 +204,9 @@ cron.schedule(
 //       },
 //       { sort: { priority: -1, createdAt: 1 }, returnDocument: 'after' }
 //     );
-
+//
 //     if (!instantCampaign) return;
-
+//
 //     const deliveredCount = await broadcastPushNotification({
 //       title: instantCampaign.title,
 //       body: instantCampaign.body,
@@ -212,7 +214,7 @@ cron.schedule(
 //       targetScreen: instantCampaign.targetScreen,
 //       onlyEmail: instantCampaign.testEmail,
 //     });
-
+//
 //     console.log(
 //       `🔥 Sent INSTANT blast "${instantCampaign.title}" to ${deliveredCount} device(s).`
 //     );
@@ -222,7 +224,7 @@ cron.schedule(
 // });
 
 // =========================================================================
-// 3. 5-MINUTE SESSION REMINDER CRON (Every 2 Mins — Push First, Email Fallback)
+// 3. 5-MINUTE VIDEO SESSION REMINDER CRON (Every 2 Mins)
 // =========================================================================
 cron.schedule('*/2 * * * *', async () => {
   try {
@@ -231,6 +233,7 @@ cron.schedule('*/2 * * * *', async () => {
 
     const rawCandidates = await CallRequest.collection
       .find({
+        requestType: { $ne: 'quick_question' },
         status: 'accepted',
         paymentStatus: 'paid',
         scheduledAt: { $gt: now, $lte: inSevenMins },
@@ -255,7 +258,7 @@ cron.schedule('*/2 * * * *', async () => {
 
       if (!lockResult.modifiedCount) continue;
 
-    const session = await CallRequest.findById(item._id)
+      const session = await CallRequest.findById(item._id)
         .populate('requester', 'name')
         .populate('recipient', 'name');
 
@@ -263,7 +266,6 @@ cron.schedule('*/2 * * * *', async () => {
 
       const durationMins = session.durationMinutes || 30;
 
-      // Push notifications only (no 5-minute reminder emails)
       await Promise.all([
         sendPushNotification(
           session.recipient._id,
@@ -283,7 +285,7 @@ cron.schedule('*/2 * * * *', async () => {
 });
 
 // =========================================================================
-// 4. SESSION COMPLETION, ZOMBIE ROOM KILLER & UNPAID EXPIRY CRON (Every 2 Mins)
+// 4. VIDEO SESSION COMPLETION, ZOMBIE ROOM KILLER & UNPAID EXPIRY CRON (Every 2 Mins)
 // =========================================================================
 cron.schedule('*/2 * * * *', async () => {
   try {
@@ -292,6 +294,7 @@ cron.schedule('*/2 * * * *', async () => {
 
     await CallRequest.collection.updateMany(
       {
+        requestType: { $ne: 'quick_question' },
         status: { $in: ['pending', 'holding', 'offer_made', 'accepted'] },
         paymentStatus: 'pending',
         scheduledAt: { $lt: fiveMinsAgo },
@@ -308,6 +311,7 @@ cron.schedule('*/2 * * * *', async () => {
 
     const rawReconcile = await CallRequest.collection
       .find({
+        requestType: { $ne: 'quick_question' },
         status: 'accepted',
         paymentStatus: 'paid',
         scheduledAt: { $lt: fiveMinsAgo },
@@ -329,7 +333,8 @@ cron.schedule('*/2 * * * *', async () => {
         ? new Date(session.scheduledEndAt).getTime()
         : startMs + durationMins * 60 * 1000;
 
-      if (now.getTime() < endMs + 5 * 60 * 1000) {
+      // Never finalize no-show or force-close the room until scheduled end + 10 mins grace
+      if (now.getTime() < endMs + SESSION_GRACE_MS) {
         continue;
       }
 
@@ -344,7 +349,7 @@ cron.schedule('*/2 * * * *', async () => {
       const roomName =
         session.videoSession?.roomName || session.zoomMeeting?.meetingId;
       const isFinalized = session.status === 'completed';
-      const isPastHardCutoff = now.getTime() >= endMs + 15 * 60 * 1000;
+      const isPastHardCutoff = now.getTime() >= endMs + SESSION_GRACE_MS;
 
       if (
         roomName &&
@@ -377,6 +382,124 @@ cron.schedule('*/2 * * * *', async () => {
     }
   } catch (error) {
     console.error('❌ Session Reconciliation Cron Error:', error.message);
+  }
+});
+
+// =========================================================================
+// 5. QUICK QUESTION (24h / 48h / 72h) REMINDER & AUTO-REFUND CRON (Every 5 Mins)
+// =========================================================================
+cron.schedule('*/5 * * * *', async () => {
+  try {
+    const now = new Date();
+    const inSixHours = new Date(now.getTime() + 6 * 60 * 60 * 1000);
+
+    // 5A. Send one-time 6-hour warning push to Mentor before deadline expires
+    const dueSoonItems = await CallRequest.collection
+      .find({
+        requestType: 'quick_question',
+        status: 'accepted',
+        paymentStatus: 'paid',
+        'quickQuestion.dueAt': { $gt: now, $lte: inSixHours },
+        $or: [
+          { reminderEmailSent: { $ne: true } },
+          { reminderEmailSent: { $exists: false } },
+        ],
+      })
+      .toArray();
+
+    for (const item of dueSoonItems) {
+      const claim = await CallRequest.collection.updateOne(
+        {
+          _id: item._id,
+          $or: [
+            { reminderEmailSent: { $ne: true } },
+            { reminderEmailSent: { $exists: false } },
+          ],
+        },
+        { $set: { reminderEmailSent: true } }
+      );
+      if (!claim.modifiedCount) continue;
+
+      const qqDoc = await CallRequest.findById(item._id)
+        .populate('requester', 'name')
+        .populate('recipient', 'name');
+
+      if (!qqDoc?.recipient) continue;
+
+      const learnerName = qqDoc.requester?.name || 'a learner';
+      await sendPushNotification(
+        qqDoc.recipient._id,
+        '⏰ Quick Question Due Soon!',
+        `Reply to ${learnerName}'s question ("${qqDoc.topic}") before the deadline to unlock your 90% payout.`
+      ).catch(() => {});
+    }
+
+    // 5B. Expire overdue Quick Questions, credit 100% Refund Wallet & notify both users
+    const overdueItems = await CallRequest.collection
+      .find({
+        requestType: 'quick_question',
+        status: 'accepted',
+        paymentStatus: 'paid',
+        'quickQuestion.dueAt': { $lte: now },
+      })
+      .toArray();
+
+    for (const item of overdueItems) {
+      // Atomic flip ensures refund notifications fire exactly once
+      const expireLock = await CallRequest.collection.updateOne(
+        {
+          _id: item._id,
+          requestType: 'quick_question',
+          status: 'accepted',
+          paymentStatus: 'paid',
+        },
+        {
+          $set: {
+            status: 'cancelled',
+            cancelledBy: 'expert',
+            cancelReason:
+              'Mentor did not reply before the deadline. 100% credited to Refund Wallet.',
+            cancelledAt: now,
+            paymentStatus: 'failed',
+          },
+        }
+      );
+
+      if (!expireLock.modifiedCount) continue;
+
+      const qqDoc = await CallRequest.findById(item._id)
+        .populate('requester', 'name email')
+        .populate('recipient', 'name email');
+
+      if (!qqDoc?.requester) continue;
+
+      const mentorName = qqDoc.recipient?.name || 'your mentor';
+      const learnerFirst = (qqDoc.requester.name || 'Learner').split(' ')[0];
+      const replyHrs = Number(qqDoc.quickQuestion?.replyWindowHours) || 48;
+
+      await Promise.all([
+        sendPushNotification(
+          qqDoc.requester._id,
+          '💰 100% Refund Credited to Wallet',
+          `${mentorName} missed the ${replyHrs}h reply window for "${qqDoc.topic}". ₹${qqDoc.amount} is now in your Refund Wallet.`
+        ),
+        qqDoc.requester.email &&
+          sendEmail({
+            email: qqDoc.requester.email,
+            priority: 'critical',
+            subject: `💰 100% Refund Credited (₹${qqDoc.amount}) — Quick Question Expired`,
+            message: `Hi ${learnerFirst},\n\n${mentorName} could not reply to your Quick Question ("${qqDoc.topic}") within the ${replyHrs}-hour deadline.\n\n💰 100% Auto-Refund Issued: ₹${qqDoc.amount} has been automatically credited to your YBC Refund Wallet. Open My Wallet in the YB Connect app to withdraw it directly to your UPI.\n\nThank you,\nYour YB Connect Team`,
+          }),
+        qqDoc.recipient &&
+          sendPushNotification(
+            qqDoc.recipient._id,
+            'Quick Question Expired',
+            `The ${replyHrs}h deadline for "${qqDoc.topic}" passed. 100% was refunded to ${qqDoc.requester.name}.`
+          ),
+      ]).catch(() => {});
+    }
+  } catch (error) {
+    console.error('❌ Quick Question Expiry Cron Error:', error.message);
   }
 });
 

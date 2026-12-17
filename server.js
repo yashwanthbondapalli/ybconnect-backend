@@ -39,6 +39,7 @@ const livekitRoutes = require('./src/routes/livekitRoutes');
 const profileReportRoutes = require('./src/routes/profileReportRoutes');
 const dashboardRoutes = require('./src/routes/dashboardRoutes');
 const organizationRoutes = require('./src/routes/organizationRoutes');
+const googleCalendarRoutes = require('./src/routes/googleCalendarRoutes');
 
 const app = express();
 
@@ -159,6 +160,7 @@ app.use('/api/v1/livekit', livekitRoutes);
 app.use('/api/v1/organizations', organizationRoutes);
 app.use('/api/v1/zoom', zoomRoutes);
 app.use('/api/v1/profile-reports', profileReportRoutes);
+app.use('/api/v1/google-calendar', googleCalendarRoutes);
 
 // Global Error Handler
 app.use(errorHandler);

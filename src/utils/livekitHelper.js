@@ -9,10 +9,11 @@ try {
   // Fallback to RFC-compliant JWT signing if SDK is ESM-only
 }
 
-// If a client stops sending 20s heartbeats for >65s (e.g. app killed / battery dead),
-// cap their active time chunk at lastSeenAt + 20s so nobody can fake attendance.
-const HEARTBEAT_TIMEOUT_MS = 65 * 1000;
-const HEARTBEAT_GRACE_CREDIT_MS = 20 * 1000;
+// Matches 30s client heartbeat interval cleanly (same as livekitController.js)
+const HEARTBEAT_TIMEOUT_MS = 95 * 1000;
+const HEARTBEAT_GRACE_CREDIT_MS = 30 * 1000;
+const SESSION_GRACE_MINUTES = 10; // Keep sessions open 10 mins past scheduled end (e.g. 7:00-7:10 -> 7:20)
+const SESSION_GRACE_MS = SESSION_GRACE_MINUTES * 60 * 1000;
 
 /**
  * Returns the deterministic, private LiveKit room name for a booking
@@ -250,7 +251,7 @@ const recordParticipantJoin = async (callRequest, role, eventTime = new Date()) 
     vs.overlapStartedAt = now;
   }
 
-  if (vs.status === 'waiting') {
+if (vs.status === 'waiting' || vs.status === 'server_capacity_hold') {
     vs.status = 'in_progress';
   }
   if (callRequest.zoomMeeting.status === 'waiting') {
@@ -324,8 +325,12 @@ const evaluateSessionState = async (
   const nowMs = now.getTime();
   const vs = callRequest.videoSession;
 
-  // Do not mutate already finalized sessions
-  if (['completed', 'expert_no_show', 'student_no_show'].includes(vs.status)) {
+// Do not mutate already finalized or server-capacity-protected sessions
+  if (
+    ['completed', 'expert_no_show', 'student_no_show', 'server_capacity_hold'].includes(
+      vs.status
+    )
+  ) {
     return callRequest;
   }
 
@@ -340,27 +345,28 @@ const evaluateSessionState = async (
     ? new Date(callRequest.scheduledEndAt).getTime()
     : scheduledStartMs + durationSec * 1000;
 
-  // 1. Required Simultaneous Overlap = 70% of Booked Duration
-  // (10m -> 420s, 20m -> 840s, 30m -> 1260s, 40m -> 1680s, 60m -> 2520s)
-  const requiredOverlapSec = Math.round(durationSec * 0.7);
+ // 1. Required Simultaneous Overlap = 50% of Booked Duration
+  // (10m -> 300s, 20m -> 600s, 30m -> 900s, 40m -> 1200s, 60m -> 1800s)
+  const requiredOverlapSec = Math.round(durationSec * 0.5);
   const actualOverlapSec = vs.bothConnectedSeconds || 0;
 
-  // CASE A: Both participants talked together for >= 70% of the booked session!
+  // CASE A: Both participants talked together for >= 50% of the booked session!
   if (vs.expertJoinedAt && vs.studentJoinedAt && actualOverlapSec >= requiredOverlapSec) {
     callRequest.status = 'completed';
     if (callRequest.paymentStatus === 'paid') {
       callRequest.paymentStatus = 'payout_ready';
     }
     vs.status = 'completed';
-    vs.completionReason = 'both_attended_70_percent_plus';
+    vs.completionReason = 'both_attended_50_percent_plus';
     vs.endedAt = vs.endedAt || now;
     callRequest.zoomMeeting.status = 'completed';
     return callRequest;
   }
 
-  // While the session window is still open (before scheduledEndAt), DO NOT penalize or close early!
-  // This allows participants to reconnect after network drops or finish their call.
-  if (!isFinalCheck && nowMs < scheduledEndMs) {
+ const sessionCloseMs = scheduledEndMs + SESSION_GRACE_MS;
+
+  // Never finalize student_no_show or expert_no_show before scheduled end + 10 mins grace
+  if (nowMs < sessionCloseMs) {
     // Early Bird Reset: If someone tested the room before scheduledStartMs and left
     if (
       nowMs < scheduledStartMs &&
@@ -374,20 +380,13 @@ const evaluateSessionState = async (
     return callRequest;
   }
 
-  // Overtime Protection: If both are STILL actively connected inside the room right now
-  // (within 15 minutes past scheduledEndMs), let them finish talking so they can hit 70%!
-  const bothActivelyInRoom = Boolean(vs.expertLastJoinedAt && vs.studentLastJoinedAt);
-  if (bothActivelyInRoom && nowMs < scheduledEndMs + 15 * 60 * 1000) {
-    return callRequest;
-  }
-
   // ============================================================================
   // FINAL ADJUDICATION (Runs after scheduledEndAt when call < 70% overlap)
   // ============================================================================
-  // Punctuality threshold: Expert must arrive within first 10 mins (or first 5 mins for a 10m call)
+ // Punctuality threshold: Expert must arrive within first 10 mins (or first 5 mins for a 10m call)
   const maxExpertLateArrivalMs = (durationMins <= 10 ? 5 : 10) * 60 * 1000;
-  // Minimum wait time: Expert must stay in the room at least 10 mins (or 7 mins for a 10m call)
-  const requiredExpertWaitSec = durationMins <= 10 ? 420 : 600;
+  // Minimum wait time: 50% of booked session duration
+  const requiredExpertWaitSec = Math.round(durationSec * 0.5);
 
   const expertJoinedOnTime =
     vs.expertJoinedAt &&

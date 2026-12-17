@@ -1,77 +1,62 @@
-// backend/src/controllers/reportController.js
+// backend/src/models/Report.js
 const mongoose = require('mongoose');
-const Report = require('../models/Report');
 
-exports.createReport = async (req, res) => {
-  try {
-    const {
-      reportedUserId,
-      contentId,
-      contentType,
-      reportedContentSnapshot,
-      reasonCategory,
-      userComment,
-    } = req.body;
+const reportSchema = new mongoose.Schema(
+  {
+    reporter: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+      index: true,
+    },
+    reportedUser: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+      index: true,
+    },
+    contentId: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 100,
+      index: true,
+    },
+    contentType: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 50,
+      default: 'post',
+    },
+    reportedContentSnapshot: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 2000,
+    },
+    reasonCategory: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 100,
+    },
+    userComment: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 1000,
+    },
+    status: {
+      type: String,
+      enum: ['pending', 'reviewed', 'resolved', 'dismissed'],
+      default: 'pending',
+    },
+  },
+  { timestamps: true }
+);
 
-    const reporterId = String(req.user._id || req.user.id);
+// Prevent duplicate reports by the same user on the same content
+reportSchema.index({ reporter: 1, contentId: 1 }, { unique: true });
 
-    if (
-      !reportedUserId ||
-      !mongoose.Types.ObjectId.isValid(reportedUserId) ||
-      !contentId
-    ) {
-      return res.status(400).json({
-        success: false,
-        error: 'Valid reportedUserId and contentId are required.',
-      });
-    }
-
-    if (reporterId === String(reportedUserId)) {
-      return res.status(400).json({
-        success: false,
-        error: 'You cannot report your own content.',
-      });
-    }
-
-    const existingReport = await Report.findOne({
-      reporter: reporterId,
-      contentId: String(contentId).trim(),
-    });
-    if (existingReport) {
-      return res.status(400).json({
-        success: false,
-        error: 'You have already submitted a report for this specific content.',
-      });
-    }
-
-    await Report.create({
-      reporter: reporterId,
-      reportedUser: reportedUserId,
-      contentId: String(contentId).trim().slice(0, 100),
-      contentType:
-        typeof contentType === 'string' ? contentType.trim().slice(0, 50) : 'post',
-      reportedContentSnapshot:
-        typeof reportedContentSnapshot === 'string'
-          ? reportedContentSnapshot.trim().slice(0, 2000)
-          : '',
-      reasonCategory:
-        typeof reasonCategory === 'string'
-          ? reasonCategory.trim().slice(0, 100)
-          : 'Other',
-      userComment:
-        typeof userComment === 'string' ? userComment.trim().slice(0, 1000) : '',
-    });
-
-    res.status(201).json({
-      success: true,
-      message:
-        'Report submitted successfully. The YB Connect team will review this shortly.',
-    });
-  } catch (error) {
-    console.error('Report Creation Error:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to submit report. Please try again.',
-    });
-  }
-};
+module.exports = mongoose.models.Report || mongoose.model('Report', reportSchema);

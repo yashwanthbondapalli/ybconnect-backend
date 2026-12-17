@@ -13,6 +13,8 @@ try {
 
 const HEARTBEAT_TIMEOUT_MS = 95 * 1000; // Matches 30s heartbeat interval cleanly
 const HEARTBEAT_GRACE_CREDIT_MS = 30 * 1000;
+const SESSION_GRACE_MINUTES = 10; // Room stays open 10 mins past scheduled end (e.g. 7:00-7:10 -> 7:20)
+const SESSION_GRACE_MS = SESSION_GRACE_MINUTES * 60 * 1000;
 const WEB_MEET_BASE_URL = process.env.WEB_APP_URL || 'https://ybconnect.in';
 
 const getRoomNameForRequest = (requestId) => {
@@ -327,27 +329,26 @@ const evaluateSessionState = async (
     ? new Date(callRequest.scheduledEndAt).getTime()
     : scheduledStartMs + durationSec * 1000;
 
-  const requiredOverlapSec = Math.round(durationSec * 0.7);
+ const requiredOverlapSec = Math.round(durationSec * 0.5);
   const actualOverlapSec = vs.bothConnectedSeconds || 0;
 
   if (vs.expertJoinedAt && vs.studentJoinedAt && actualOverlapSec >= requiredOverlapSec) {
     callRequest.status = 'completed';
     if (callRequest.paymentStatus === 'paid') callRequest.paymentStatus = 'payout_ready';
     vs.status = 'completed';
-    vs.completionReason = 'both_attended_70_percent_plus';
+    vs.completionReason = 'both_attended_50_percent_plus';
     vs.endedAt = vs.endedAt || now;
     callRequest.zoomMeeting.status = 'completed';
     return callRequest;
   }
 
-  if (!isFinalCheck && nowMs < scheduledEndMs) return callRequest;
+const sessionCloseMs = scheduledEndMs + SESSION_GRACE_MS;
 
-  const bothActivelyInRoom = Boolean(vs.expertLastJoinedAt && vs.studentLastJoinedAt);
-  if (bothActivelyInRoom && nowMs < scheduledEndMs + 15 * 60 * 1000) return callRequest;
+  // Never finalize student_no_show or expert_no_show before scheduled end + 10 mins grace
+  if (nowMs < sessionCloseMs) return callRequest;
 
-  const maxExpertLateArrivalMs = (durationMins <= 10 ? 5 : 10) * 60 * 1000;
-  const requiredExpertWaitSec = durationMins <= 10 ? 420 : 600;
-
+const maxExpertLateArrivalMs = (durationMins <= 10 ? 5 : 10) * 60 * 1000;
+  const requiredExpertWaitSec = Math.round(durationSec * 0.5);
   const expertJoinedOnTime =
     vs.expertJoinedAt && new Date(vs.expertJoinedAt).getTime() <= scheduledStartMs + maxExpertLateArrivalMs;
   const expertMetWaitRequirement = (vs.expertPresentSeconds || 0) >= requiredExpertWaitSec;
@@ -388,13 +389,17 @@ const buildSessionAccessPayload = async (callRequest, userIdStr) => {
     throw err;
   }
 
-  if (['cancelled', 'rejected'].includes(callRequest.status)) {
+ if (['cancelled', 'rejected'].includes(callRequest.status)) {
     const err = new Error(`Appointment has been ${callRequest.status}.`);
     err.statusCode = 400;
     throw err;
   }
 
-  if (!['paid', 'payout_ready', 'payout_processing'].includes(callRequest.paymentStatus)) {
+  if (
+    !['paid', 'payout_ready', 'payout_processing', 'payout_completed'].includes(
+      callRequest.paymentStatus
+    )
+  ) {
     const err = new Error('Payment must be completed before joining.');
     err.statusCode = 402;
     throw err;
@@ -403,11 +408,12 @@ const buildSessionAccessPayload = async (callRequest, userIdStr) => {
   const nowMs = Date.now();
   const scheduledStartMs = new Date(callRequest.scheduledAt).getTime();
   const durationMinutes = Number(callRequest.durationMinutes) || 30;
-  const scheduledEndMs = scheduledStartMs + durationMinutes * 60 * 1000;
+  const scheduledEndMs = callRequest.scheduledEndAt
+    ? new Date(callRequest.scheduledEndAt).getTime()
+    : scheduledStartMs + durationMinutes * 60 * 1000;
 
   const earliestJoinMs = scheduledStartMs - 5 * 60 * 1000;
-  const latestJoinMs = scheduledEndMs + 15 * 60 * 1000; // Strictly capped at +15m grace to save LiveKit minutes
-
+  const latestJoinMs = scheduledEndMs + SESSION_GRACE_MS; // Strictly capped at +10m grace past scheduled end
   if (nowMs > latestJoinMs) {
     const err = new Error('The scheduled window for this session has ended.');
     err.statusCode = 400;
@@ -562,14 +568,18 @@ exports.createWebCallLink = async (req, res, next) => {
       return res.status(403).json({ success: false, error: 'Unauthorized participant.' });
     }
 
-    if (callRequest.status !== 'accepted') {
+   if (!['accepted', 'completed'].includes(callRequest.status)) {
       return res.status(400).json({
         success: false,
         error: 'Only confirmed appointments have an active video link.',
       });
     }
 
-    if (!['paid', 'payout_ready', 'payout_processing'].includes(callRequest.paymentStatus)) {
+    if (
+      !['paid', 'payout_ready', 'payout_processing', 'payout_completed'].includes(
+        callRequest.paymentStatus
+      )
+    ) {
       return res.status(402).json({
         success: false,
         error: 'Payment must be completed before generating a meeting link.',
@@ -579,7 +589,10 @@ exports.createWebCallLink = async (req, res, next) => {
     const nowMs = Date.now();
     const scheduledStartMs = new Date(callRequest.scheduledAt).getTime();
     const durationMinutes = Number(callRequest.durationMinutes) || 30;
-    const latestJoinMs = scheduledStartMs + (durationMinutes + 15) * 60 * 1000;
+    const scheduledEndMs = callRequest.scheduledEndAt
+      ? new Date(callRequest.scheduledEndAt).getTime()
+      : scheduledStartMs + durationMinutes * 60 * 1000;
+    const latestJoinMs = scheduledEndMs + SESSION_GRACE_MS;
 
     if (nowMs > latestJoinMs) {
       return res.status(400).json({
@@ -723,10 +736,13 @@ const handleSessionEventCore = async ({ requestId, userIdStr, action, errorReaso
   flushAttendanceTimers(callRequest, now);
     await evaluateSessionState(callRequest, { isFinalCheck: false, referenceTime: now });
 
-    // Hard cutoff enforcement: never allow a room to burn free LiveKit minutes past +15m grace
+   // Hard cutoff enforcement: close room strictly at scheduled end + 10 mins grace
     const durationMins = Number(callRequest.durationMinutes) || 30;
-    const hardCutoffMs =
-      new Date(callRequest.scheduledAt).getTime() + (durationMins + 15) * 60 * 1000;
+    const scheduledEndMs = callRequest.scheduledEndAt
+      ? new Date(callRequest.scheduledEndAt).getTime()
+      : new Date(callRequest.scheduledAt).getTime() + durationMins * 60 * 1000;
+    const hardCutoffMs = scheduledEndMs + SESSION_GRACE_MS;
+
     if (now.getTime() > hardCutoffMs) {
       await forceCloseRoom(callRequest.videoSession.roomName);
       callRequest._forceDisconnect = true;
@@ -737,15 +753,19 @@ const handleSessionEventCore = async ({ requestId, userIdStr, action, errorReaso
     await callRequest.save();
   } else if (action === 'leave') {
     await recordParticipantLeave(callRequest, role, now);
-    // If both participants are out and call is already completed, close the LiveKit room immediately
+    // Only force-close if the +10 min grace window has already passed (LiveKit's departureTimeout: 20 frees empty rooms safely before then)
+    const durationMins = Number(callRequest.durationMinutes) || 30;
+    const scheduledEndMs = callRequest.scheduledEndAt
+      ? new Date(callRequest.scheduledEndAt).getTime()
+      : new Date(callRequest.scheduledAt).getTime() + durationMins * 60 * 1000;
     if (
       !callRequest.videoSession?.expertLastJoinedAt &&
       !callRequest.videoSession?.studentLastJoinedAt &&
-      callRequest.videoSession?.status === 'completed'
+      now.getTime() > scheduledEndMs + SESSION_GRACE_MS
     ) {
       await forceCloseRoom(callRequest.videoSession.roomName);
     }
-  }else if (action === 'quota_error') {
+  } else if (action === 'quota_error') {
     // Protect both student and mentor if LiveKit free plan / quota is reached
     ensureBookingVideoSession(callRequest);
     flushAttendanceTimers(callRequest, now);

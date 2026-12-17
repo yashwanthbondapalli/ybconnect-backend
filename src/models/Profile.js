@@ -100,12 +100,22 @@ const ProfileSchema = new mongoose.Schema(
     industries: { type: [String], default: [] },
     interests: { type: [String], default: [] },
 
-    // -- LOGISTICS, PAYOUTS & PRICING --
+   // -- LOGISTICS, PAYOUTS & PRICING --
     zoomCredentials: {
       accessToken: String,
       refreshToken: String,
       accountId: String,
       isConnected: { type: Boolean, default: true },
+    },
+    googleCalendar: {
+      isConnected: { type: Boolean, default: false },
+      email: { type: String, trim: true, default: '' },
+      calendarId: { type: String, trim: true, default: 'primary' },
+      accessToken: { type: String, default: '' },
+      refreshToken: { type: String, default: '' },
+      tokenExpiry: { type: Date },
+      connectedAt: { type: Date },
+      lastSyncedAt: { type: Date },
     },
     accountNumber: { type: String, trim: true },
     ifscCode: { type: String, trim: true },
@@ -125,6 +135,15 @@ const ProfileSchema = new mongoose.Schema(
         },
       ],
       default: () => DEFAULT_SESSION_PRICING,
+    },
+
+    // INSTANT 1-STEP BOOKING & QUICK QUESTION (₹49-₹999 ASYNC Q&A)
+    autoAcceptBookings: { type: Boolean, default: false },
+    quickQuestion: {
+      isEnabled: { type: Boolean, default: false },
+      price: { type: Number, default: 99, min: 49, max: 999 },
+      replyWindowHours: { type: Number, enum: [24, 48, 72], default: 48 },
+      promptHint: { type: String, trim: true, maxLength: 200, default: '' },
     },
 
     // -- STRUCTURED SECTIONS (EXPERT ONLY) --
@@ -221,10 +240,14 @@ ProfileSchema.set('toJSON', {
     delete ret.accountNumber;
     delete ret.ifscCode;
     delete ret.razorpayAccountId;
-    if (ret.zoomCredentials) {
+   if (ret.zoomCredentials) {
       delete ret.zoomCredentials.accessToken;
       delete ret.zoomCredentials.refreshToken;
       ret.zoomCredentials.isConnected = true;
+    }
+    if (ret.googleCalendar) {
+      delete ret.googleCalendar.accessToken;
+      delete ret.googleCalendar.refreshToken;
     }
     if (!ret.sessionPricing || ret.sessionPricing.length === 0) {
       ret.sessionPricing = DEFAULT_SESSION_PRICING;

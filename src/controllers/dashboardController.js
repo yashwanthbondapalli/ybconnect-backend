@@ -1,12 +1,29 @@
 // backend/src/controllers/dashboardController.js
 const mongoose = require('mongoose');
 const CallRequest = require('../models/CallRequest');
+const { expireOverdueQuickQuestions } = require('./requestController');
+
+const MIN_MENTOR_PAYOUT_NET = 250;
+
+// Matches paymentController.js: resolves the mentor's base session/question price
+// (backward-compatible with older records that only stored `amount`)
+const getBaseSessionAmount = (item) => {
+  if (Number(item?.baseAmount) > 0) {
+    return Math.round(Number(item.baseAmount));
+  }
+  const amt = Math.max(0, Math.round(Number(item?.amount) || 0));
+  const fee = Math.max(0, Math.round(Number(item?.serviceAndVideoFee) || 0));
+  return Math.max(0, amt - fee);
+};
 
 exports.getExpertDashboard = async (req, res, next) => {
   try {
     const userId = new mongoose.Types.ObjectId(String(req.user._id || req.user.id));
 
-    // Fetch all sessions where this user is the Mentor (recipient)
+    // Auto-credit 100% Refund Wallet if any paid Quick Question passed its reply deadline
+    await expireOverdueQuickQuestions(userId);
+
+    // Fetch all sessions & quick questions where this user is the Mentor (recipient)
     const expertRequests = await CallRequest.collection
       .find({ recipient: userId })
       .toArray();
@@ -30,7 +47,7 @@ exports.getExpertDashboard = async (req, res, next) => {
       chartLabels.push(monthNames[d.getMonth()]);
     }
 
-    // 2. Process mentor earnings & stats
+    // 2. Process mentor earnings & stats (strictly on mentor's base price)
     expertRequests.forEach((request) => {
       const isPaidOrProcessing = [
         'paid',
@@ -44,7 +61,7 @@ exports.getExpertDashboard = async (req, res, next) => {
         request.zoomMeeting?.status !== 'expert_no_show';
 
       if (request.status === 'completed' && isPaidOrProcessing && isNotExpertNoShow) {
-        const amt = Number(request.amount) || 0;
+        const amt = getBaseSessionAmount(request);
         totalEarnings += amt;
         totalCalls += 1;
 
@@ -69,7 +86,7 @@ exports.getExpertDashboard = async (req, res, next) => {
         hasValidPayment &&
         isNotExpertNoShow
       ) {
-        withdrawableGross += Number(request.amount) || 0;
+        withdrawableGross += getBaseSessionAmount(request);
       }
 
       if (request.status === 'accepted') {
@@ -77,7 +94,7 @@ exports.getExpertDashboard = async (req, res, next) => {
       }
     });
 
-    // 3. Calculate Student Refundable Balance (Paid sessions that were cancelled/rejected/expert_no_show)
+    // 3. Calculate Student Refundable Balance (100% of session base price)
     const refundableSessions = await CallRequest.collection
       .find({
         requester: userId,
@@ -92,14 +109,21 @@ exports.getExpertDashboard = async (req, res, next) => {
       .toArray();
 
     const refundableAmount = refundableSessions.reduce(
-      (sum, item) => sum + Math.max(0, Number(item.amount) || 0),
+      (sum, item) => sum + getBaseSessionAmount(item),
       0
     );
 
-    // 4. Recent Bookings (Both as Mentor and as Student so Transaction History works for everyone)
+    // 4. Recent Bookings (Excludes abandoned expired unpaid holds so history stays clean)
     const recentRaw = await CallRequest.collection
       .find({
         $or: [{ recipient: userId }, { requester: userId }],
+        $nor: [
+          {
+            status: 'holding',
+            paymentStatus: 'pending',
+            expiresAt: { $lte: new Date() },
+          },
+        ],
       })
       .sort({ createdAt: -1 })
       .limit(10)
@@ -122,6 +146,7 @@ exports.getExpertDashboard = async (req, res, next) => {
           withdrawableGross,
           totalCalls,
           upcomingSessions,
+          minWithdrawalAmount: MIN_MENTOR_PAYOUT_NET,
         },
         refundStats: {
           refundableAmount,

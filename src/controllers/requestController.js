@@ -6,6 +6,11 @@ const User = require('../models/User');
 const sendEmail = require('../utils/emailHelper');
 const sendPushNotification = require('../utils/pushHelper');
 const { ensureBookingVideoSession } = require('../utils/livekitHelper');
+const {
+  getBusyIntervals,
+  updateCalendarEvent,
+  deleteCalendarEvent,
+} = require('../utils/googleCalendarHelper');
 
 const DEFAULT_FLOOR_BY_DURATION = {
   10: 10, // Change to 199 before Play Store launch if you no longer need ₹10 test calls
@@ -17,8 +22,6 @@ const DEFAULT_FLOOR_BY_DURATION = {
 
 const NUDGE_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes between nudges
 const nudgeCooldownMap = new Map();
-
-
 
 const formatIST = (dateInput) => {
   if (!dateInput) return 'TBD';
@@ -34,35 +37,126 @@ const formatIST = (dateInput) => {
   });
 };
 
+// Automatically refunds 100% to learner Refund Wallet if a paid Quick Question passes its reply deadline
+const expireOverdueQuickQuestions = async (userId = null) => {
+  try {
+    const filter = {
+      requestType: 'quick_question',
+      status: 'accepted',
+      paymentStatus: 'paid',
+      'quickQuestion.dueAt': { $lte: new Date() },
+    };
+    if (userId && mongoose.Types.ObjectId.isValid(String(userId))) {
+      const oid = new mongoose.Types.ObjectId(String(userId));
+      filter.$or = [{ requester: oid }, { recipient: oid }];
+    }
+
+    await CallRequest.collection.updateMany(filter, {
+      $set: {
+        status: 'cancelled',
+        cancelledBy: 'expert',
+        cancelReason:
+          'Mentor did not reply before the deadline. 100% credited to Refund Wallet.',
+        cancelledAt: new Date(),
+        paymentStatus: 'failed',
+      },
+    });
+  } catch (err) {
+    console.error('Quick question expiry check warning:', err.message);
+  }
+};
+exports.expireOverdueQuickQuestions = expireOverdueQuickQuestions;
+
+// Serializes concurrent booking/accept checks per mentor to prevent millisecond double-booking races
+const expertSlotLockChains = new Map();
+const withExpertSlotLock = async (expertId, taskFn) => {
+  const key = String(expertId);
+  const prevChain = expertSlotLockChains.get(key) || Promise.resolve();
+  let releaseNext;
+  const currentStep = new Promise((resolve) => {
+    releaseNext = resolve;
+  });
+  const chained = prevChain.then(() => currentStep);
+  expertSlotLockChains.set(key, chained);
+
+  await prevChain;
+  try {
+    return await taskFn();
+  } finally {
+    releaseNext();
+    if (expertSlotLockChains.get(key) === chained) {
+      expertSlotLockChains.delete(key);
+    }
+  }
+};
+
 /**
- * Checks whether `[startMs, endMs]` overlaps any already-accepted booking for the expert
+ * Checks whether `[startMs, endMs]` overlaps any active video call request or booking for the expert.
+ * Ignores Quick Questions and expired temporary holds.
  */
-const findOverlappingBooking = async (expertId, startMs, endMs, excludeRequestId = null) => {
+const findOverlappingBooking = async (
+  expertId,
+  startMs,
+  endMs,
+  excludeRequestId = null,
+  { includePending = true, bufferMinutes = 0 } = {}
+) => {
+  const bufferMs = Math.max(0, Number(bufferMinutes) || 0) * 60 * 1000;
   const windowLookback = new Date(startMs - 2 * 60 * 60 * 1000);
   const windowLookahead = new Date(endMs + 2 * 60 * 60 * 1000);
 
+  const statusesToCheck = includePending
+    ? ['pending', 'holding', 'accepted', 'completed']
+    : ['accepted', 'completed'];
+
   const query = {
-    recipient: new mongoose.Types.ObjectId(expertId),
-    status: 'accepted',
+    recipient: new mongoose.Types.ObjectId(String(expertId)),
+    status: { $in: statusesToCheck },
     scheduledAt: { $gte: windowLookback, $lte: windowLookahead },
   };
   if (excludeRequestId) {
-    query._id = { $ne: new mongoose.Types.ObjectId(excludeRequestId) };
+    query._id = { $ne: new mongoose.Types.ObjectId(String(excludeRequestId)) };
   }
 
   const candidates = await CallRequest.collection.find(query).toArray();
   const nowMs = Date.now();
 
   return candidates.find((item) => {
-    const existingStartMs = new Date(item.scheduledAt).getTime();
-    if (existingStartMs < nowMs && item.paymentStatus !== 'paid') {
+    if (!item.scheduledAt) return false;
+    if (item.requestType === 'quick_question') return false;
+
+    if (
+      item.status === 'holding' &&
+      item.expiresAt &&
+      new Date(item.expiresAt).getTime() <= nowMs
+    ) {
       return false;
     }
+
+    if (['failed', 'refunded', 'refund_processing'].includes(item.paymentStatus)) {
+      return false;
+    }
+
+    const isPaid = [
+      'paid',
+      'payout_ready',
+      'payout_processing',
+      'payout_completed',
+    ].includes(item.paymentStatus);
+
+    const existingStartMs = new Date(item.scheduledAt).getTime();
+    if (Number.isNaN(existingStartMs)) return false;
+
+    if (existingStartMs < nowMs && !isPaid) {
+      return false;
+    }
+
     const durMins = Number(item.durationMinutes) || 30;
     const existingEndMs = item.scheduledEndAt
       ? new Date(item.scheduledEndAt).getTime()
       : existingStartMs + durMins * 60 * 1000;
-    return startMs < existingEndMs && endMs > existingStartMs;
+
+    return startMs < existingEndMs + bufferMs && endMs + bufferMs > existingStartMs;
   });
 };
 
@@ -84,6 +178,7 @@ exports.createCallRequest = async (req, res, next) => {
     const callRequest = await CallRequest.create({
       requester: req.user.id,
       recipient: recipientId,
+      requestType: 'video_call',
       topic,
       message,
       durationMinutes: validDuration,
@@ -104,7 +199,7 @@ exports.createCallRequest = async (req, res, next) => {
 };
 
 // ==========================================
-// CASE 2: STUDENT REQUESTS A SPECIFIC SLOT & PACKAGE (APPROVAL-FIRST)
+// CASE 2: STUDENT BOOKS A SPECIFIC SLOT (AUTO-ACCEPT 1-STEP OR APPROVAL-FIRST)
 // @route POST /api/v1/requests/instant-hold
 // ==========================================
 exports.createInstantHold = async (req, res, next) => {
@@ -156,60 +251,144 @@ exports.createInstantHold = async (req, res, next) => {
       });
     }
 
-    const slotEndMs = slotStartMs + requestedDuration * 60 * 1000;
-
-    const overlappingRequest = await findOverlappingBooking(recipientId, slotStartMs, slotEndMs);
-    if (overlappingRequest) {
-      return res.status(409).json({
+    if (typeof topic !== 'string' || !topic.trim()) {
+      return res.status(400).json({
         success: false,
-        error: 'This time slot is already booked! Please pick another time.',
+        error: 'Please enter a topic for your session.',
       });
     }
 
-    const callRequest = new CallRequest({
-      requester: req.user.id,
-      recipient: recipientId,
-      topic: topic.trim(),
-      message: message ? message.trim() : '',
-      amount,
-      durationMinutes: requestedDuration,
-      scheduledAt: new Date(slotStartMs),
-      scheduledEndAt: new Date(slotEndMs),
-      status: 'pending',
-      paymentStatus: 'pending',
-      expiresAt: undefined,
+    const slotEndMs = slotStartMs + requestedDuration * 60 * 1000;
+    const bufferMinutes = Math.max(
+      0,
+      Number(expertProfile.scheduleRules?.bufferDuration) || 0
+    );
+
+    const lockOutcome = await withExpertSlotLock(recipientId, async () => {
+      const overlappingRequest = await findOverlappingBooking(
+        recipientId,
+        slotStartMs,
+        slotEndMs,
+        null,
+        { includePending: true, bufferMinutes }
+      );
+
+      if (overlappingRequest) {
+        const isBooked =
+          overlappingRequest.status === 'accepted' ||
+          overlappingRequest.status === 'completed' ||
+          ['paid', 'payout_ready', 'payout_processing', 'payout_completed'].includes(
+            overlappingRequest.paymentStatus
+          );
+        const isMine =
+          String(overlappingRequest.requester || '') === String(req.user.id);
+
+        let conflictMessage =
+          'This time slot already has a pending request awaiting mentor approval. Please pick another open time.';
+        if (isBooked) {
+          conflictMessage = isMine
+            ? 'You already have a confirmed booking for this time slot.'
+            : 'This time slot is already booked! Please pick another open time.';
+        } else if (isMine) {
+          conflictMessage =
+            'You already requested this time slot! Check or withdraw it from your Bookings tab.';
+        }
+
+        return { conflict: true, error: conflictMessage };
+      }
+
+if (expertProfile.googleCalendar?.isConnected) {
+        const bufferMs = bufferMinutes * 60 * 1000;
+        const googleBusy = await getBusyIntervals(
+          expertProfile,
+          new Date(slotStartMs - bufferMs - 5 * 60 * 1000).toISOString(),
+          new Date(slotEndMs + bufferMs + 5 * 60 * 1000).toISOString()
+        );
+        const busyConflict = googleBusy.some(
+          (b) => slotStartMs < b.endMs + bufferMs && slotEndMs + bufferMs > b.startMs
+        );
+        if (busyConflict) {
+          return {
+            conflict: true,
+            error:
+              'The mentor just became busy on their Google Calendar during this slot. Please pick another open time.',
+          };
+        }
+      }
+
+      const isInstantAutoAccept = Boolean(expertProfile.autoAcceptBookings);
+
+      const created = new CallRequest({
+        requester: req.user.id,
+        recipient: recipientId,
+        requestType: 'video_call',
+        isInstantBooking: isInstantAutoAccept,
+        topic: topic.trim().slice(0, 100),
+        message: typeof message === 'string' ? message.trim().slice(0, 500) : '',
+        amount,
+        durationMinutes: requestedDuration,
+        scheduledAt: new Date(slotStartMs),
+        scheduledEndAt: new Date(slotEndMs),
+        status: isInstantAutoAccept ? 'holding' : 'pending',
+        paymentStatus: 'pending',
+        expiresAt: isInstantAutoAccept
+          ? new Date(Date.now() + 12 * 60 * 1000)
+          : undefined,
+      });
+
+      ensureBookingVideoSession(created);
+      await created.save();
+      return {
+        conflict: false,
+        instantBooking: isInstantAutoAccept,
+        callRequest: created,
+      };
     });
 
-    ensureBookingVideoSession(callRequest);
-    await callRequest.save();
-
-const populated = await CallRequest.findById(callRequest._id)
-      .populate('requester', 'name')
-      .populate('recipient', 'name');
-
-    // Push notification only (no email on unpaid call request)
-    try {
-      const istString = formatIST(slotStartMs);
-      await sendPushNotification(
-        recipientId,
-        '📩 New Session Request!',
-        `${populated.requester.name} requested a ${requestedDuration}m call (₹${amount}) on ${istString}. Tap to Accept or Decline!`
-      );
-    } catch (notifyErr) {
-      console.error('Failed to send new request notification:', notifyErr.message);
+    if (lockOutcome.conflict) {
+      return res.status(409).json({
+        success: false,
+        error: lockOutcome.error,
+      });
     }
 
-    res.status(201).json({ success: true, data: callRequest });
+    const callRequest = lockOutcome.callRequest;
+
+    // For approval-first mentors, notify immediately; for Auto-Accept, confirmation fires right after payment
+    if (!lockOutcome.instantBooking) {
+      const populated = await CallRequest.findById(callRequest._id)
+        .populate('requester', 'name')
+        .populate('recipient', 'name');
+
+      try {
+        const istString = formatIST(slotStartMs);
+        await sendPushNotification(
+          recipientId,
+          '📩 New Session Request!',
+          `${populated.requester.name} requested a ${requestedDuration}m call (₹${amount}) on ${istString}. Tap to Accept or Decline!`
+        );
+      } catch (notifyErr) {
+        console.error('Failed to send new request notification:', notifyErr.message);
+      }
+    }
+
+    res.status(201).json({
+      success: true,
+      instantBooking: Boolean(lockOutcome.instantBooking),
+      data: callRequest,
+    });
   } catch (error) {
     next(error);
   }
 };
 
 // ==========================================
-// FETCH BOOKINGS FOR LOGGED-IN USER (Capped + Stripped of Heavy Webhook Arrays)
+// FETCH BOOKINGS & QUICK QUESTIONS FOR LOGGED-IN USER
 // ==========================================
 exports.getRequests = async (req, res, next) => {
   try {
+    await expireOverdueQuickQuestions(req.user.id);
+
     let requests = await CallRequest.find({
       $or: [{ requester: req.user.id }, { recipient: req.user.id }],
     })
@@ -219,6 +398,17 @@ exports.getRequests = async (req, res, next) => {
       .sort({ createdAt: -1 })
       .limit(60)
       .lean();
+
+    const nowMs = Date.now();
+    requests = requests.filter(
+      (r) =>
+        !(
+          r.status === 'holding' &&
+          r.paymentStatus === 'pending' &&
+          r.expiresAt &&
+          new Date(r.expiresAt).getTime() <= nowMs
+        )
+    );
 
     requests = requests.map((reqData) => {
       if (reqData.zoomMeeting && reqData.zoomMeeting.review && !reqData.review) {
@@ -307,7 +497,8 @@ exports.updateRequestStatus = async (req, res, next) => {
           callRequest.recipient,
           startMs,
           endMs,
-          callRequest._id
+          callRequest._id,
+          { includePending: false }
         );
         if (conflict) {
           return res.status(409).json({
@@ -325,7 +516,7 @@ exports.updateRequestStatus = async (req, res, next) => {
         if (callRequest.paymentStatus === 'paid') {
           return res.status(400).json({
             success: false,
-            error: 'This session is already paid. Use Emergency Cancel instead.',
+            error: 'This session is already paid. Use Cancel & Refund instead.',
           });
         }
         callRequest.status = 'rejected';
@@ -339,7 +530,11 @@ exports.updateRequestStatus = async (req, res, next) => {
           : 0;
         const oneHourMs = 60 * 60 * 1000;
 
-        if (callRequest.paymentStatus === 'paid' && startMs > 0) {
+        if (
+          callRequest.requestType !== 'quick_question' &&
+          callRequest.paymentStatus === 'paid' &&
+          startMs > 0
+        ) {
           const timeRemainingMs = startMs - Date.now();
           if (timeRemainingMs < oneHourMs) {
             return res.status(400).json({
@@ -357,17 +552,21 @@ exports.updateRequestStatus = async (req, res, next) => {
         callRequest.cancelReason =
           cancelReason && cancelReason.trim() !== ''
             ? cancelReason.trim()
+            : callRequest.requestType === 'quick_question'
+            ? 'Declined by mentor — 100% refunded'
             : 'Emergency cancellation by mentor';
         callRequest.cancelledAt = new Date();
 
         if (wasPaid) {
           callRequest.paymentStatus = 'failed';
-          ensureBookingVideoSession(callRequest);
-          callRequest.videoSession.status = 'expert_no_show';
-          callRequest.videoSession.completionReason = 'expert_emergency_cancelled';
-          callRequest.zoomMeeting.status = 'expert_no_show';
-          callRequest.markModified('videoSession');
-          callRequest.markModified('zoomMeeting');
+          if (callRequest.requestType !== 'quick_question') {
+            ensureBookingVideoSession(callRequest);
+            callRequest.videoSession.status = 'expert_no_show';
+            callRequest.videoSession.completionReason = 'expert_emergency_cancelled';
+            callRequest.zoomMeeting.status = 'expert_no_show';
+            callRequest.markModified('videoSession');
+            callRequest.markModified('zoomMeeting');
+          }
           notificationAction = 'mentor_cancelled_paid';
         } else {
           notificationAction = 'mentor_cancelled_unpaid';
@@ -426,7 +625,8 @@ exports.updateRequestStatus = async (req, res, next) => {
           callRequest.recipient,
           selectedTimeMs,
           endTimeMs,
-          callRequest._id
+          callRequest._id,
+          { includePending: true }
         );
         if (conflict) {
           return res.status(409).json({
@@ -466,12 +666,13 @@ exports.updateRequestStatus = async (req, res, next) => {
       .populate('requester', 'name email slug profileImage expoPushToken')
       .populate('recipient', 'name email slug profileImage expoPushToken');
 
-  // 3. PUSH-ONLY NOTIFICATIONS (Email strictly reserved for paid-session refunds)
+    // 3. PUSH-ONLY NOTIFICATIONS (Email strictly reserved for paid-session refunds)
     try {
       const student = callRequest.requester;
       const expert = callRequest.recipient;
       const istTime = formatIST(callRequest.scheduledAt);
       const dur = callRequest.durationMinutes || 30;
+      const isQuickQ = callRequest.requestType === 'quick_question';
 
       if (notificationAction === 'mentor_accepted') {
         await sendPushNotification(
@@ -485,20 +686,41 @@ exports.updateRequestStatus = async (req, res, next) => {
           'Session Request Declined',
           `${expert.name} is unavailable for "${callRequest.topic}" at that time. No payment was charged.`
         );
-      } else if (notificationAction === 'mentor_cancelled_paid') {
-        // Paid session refund -> Push + Critical Refund Receipt Email
+    } else if (notificationAction === 'mentor_cancelled_paid') {
         await Promise.all([
+          !isQuickQ &&
+            callRequest.googleCalendarEventId &&
+            (async () => {
+              const mentorProfile = await Profile.findOne({
+                user: expert._id,
+              }).select('googleCalendar');
+              if (mentorProfile?.googleCalendar?.isConnected) {
+                await deleteCalendarEvent(mentorProfile, callRequest.googleCalendarEventId);
+                await CallRequest.updateOne(
+                  { _id: callRequest._id },
+                  { $set: { googleCalendarEventId: '' } }
+                );
+              }
+            })(),
           sendPushNotification(
             student._id,
-            '⚠️ Session Cancelled • 100% Refund Credited',
-            `${expert.name} had an emergency and cancelled the session on ${istTime}. ₹${callRequest.amount} is now in your Refund Wallet.`
+            isQuickQ
+              ? '💬 Quick Question Declined • 100% Refund Credited'
+              : '⚠️ Session Cancelled • 100% Refund Credited',
+            isQuickQ
+              ? `${expert.name} could not answer "${callRequest.topic}". ₹${callRequest.amount} is now in your Refund Wallet.`
+              : `${expert.name} had an emergency and cancelled the session on ${istTime}. ₹${callRequest.amount} is now in your Refund Wallet.`
           ),
           student.email &&
             sendEmail({
               email: student.email,
               priority: 'critical',
-              subject: `⚠️ Session Cancelled by ${expert.name} - 100% Refund Credited`,
-              message: `Hi ${student.name.split(' ')[0]},\n\nUnfortunately, ${expert.name} had to cancel your upcoming session ("${callRequest.topic}") scheduled for ${istTime} (IST).\n\nReason: "${callRequest.cancelReason}"\n\n💰 100% Refund Issued: Your full payment of ₹${callRequest.amount} has been automatically credited to your YB Connect Refund Wallet. You can withdraw it directly from your Dashboard in the app.\n\nWe apologize for the inconvenience.\nYour YB Connect Team`,
+              subject: isQuickQ
+                ? `💰 Quick Question Refunded (₹${callRequest.amount}) — YBC`
+                : `⚠️ Session Cancelled by ${expert.name} - 100% Refund Credited`,
+              message: isQuickQ
+                ? `Hi ${student.name.split(' ')[0]},\n\n${expert.name} was unable to answer your Quick Question ("${callRequest.topic}").\n\nReason: "${callRequest.cancelReason}"\n\n💰 100% Refund Issued: Your full payment of ₹${callRequest.amount} has been automatically credited to your YBC Refund Wallet. Open My Wallet in the app to claim it directly to your UPI.\n\nYour YBC Team`
+                : `Hi ${student.name.split(' ')[0]},\n\nUnfortunately, ${expert.name} had to cancel your upcoming session ("${callRequest.topic}") scheduled for ${istTime} (IST).\n\nReason: "${callRequest.cancelReason}"\n\n💰 100% Refund Issued: Your full payment of ₹${callRequest.amount} has been automatically credited to your YB Connect Refund Wallet. You can withdraw it directly from your Dashboard in the app.\n\nWe apologize for the inconvenience.\nYour YB Connect Team`,
             }),
         ]);
       } else if (notificationAction === 'mentor_cancelled_unpaid') {
@@ -517,13 +739,14 @@ exports.updateRequestStatus = async (req, res, next) => {
     } catch (notifyErr) {
       console.error('⚠️ Notification dispatch warning:', notifyErr.message);
     }
+
     res.status(200).json({ success: true, data: callRequest });
   } catch (error) {
     next(error);
   }
 };
 
-// @desc    Submit a rating and review for a completed session
+// @desc    Submit a rating and review for a completed session or quick question
 // @route   POST /api/v1/requests/:id/review
 exports.submitReview = async (req, res, next) => {
   try {
@@ -714,10 +937,16 @@ exports.sendNudge = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Request not found' });
     }
 
+    if (request.requestType === 'quick_question') {
+      return res.status(400).json({
+        success: false,
+        error: 'Video call reminders are only available for 1:1 video calls.',
+      });
+    }
+
     const isRequester = request.requester._id.toString() === req.user.id;
     const isRecipient = request.recipient._id.toString() === req.user.id;
 
-    // Security check: only participants of this booking can send reminders
     if (!isRequester && !isRecipient) {
       return res.status(403).json({
         success: false,
@@ -739,7 +968,6 @@ exports.sendNudge = async (req, res, next) => {
       return res.status(400).json({ success: false, error: 'Maximum reminders sent.' });
     }
 
-    // 2-minute anti-spam cooldown per booking/user
     const cooldownKey = `${request._id}_${req.user.id}`;
     const lastSentAt = nudgeCooldownMap.get(cooldownKey) || 0;
     const elapsedMs = Date.now() - lastSentAt;
@@ -768,11 +996,551 @@ exports.sendNudge = async (req, res, next) => {
     request.nudgesSent = (request.nudgesSent || 0) + 1;
     await request.save();
 
-   try {
+    try {
       await sendPushNotification(receiver._id, 'Video Call Reminder! ⏰', finalNotificationMsg);
     } catch (pushErr) {}
 
     res.status(200).json({ success: true, nudgesSent: request.nudgesSent });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// =========================================================================
+// MENTOR PROPOSES RESCHEDULE (MAX 1 CHANCE PER CALL, LOCKED < 15 MIN BEFORE CALL)
+// @route POST /api/v1/requests/:id/reschedule
+// =========================================================================
+exports.proposeReschedule = async (req, res, next) => {
+  try {
+    const { proposedSlots, reason } = req.body;
+
+    let callRequest = await CallRequest.findById(req.params.id);
+    if (!callRequest) {
+      return res.status(404).json({ success: false, error: 'Booking not found.' });
+    }
+
+    if (callRequest.requestType === 'quick_question') {
+      return res.status(400).json({
+        success: false,
+        error: 'Quick Questions cannot be rescheduled.',
+      });
+    }
+
+    if (callRequest.recipient.toString() !== req.user.id) {
+      return res.status(403).json({
+        success: false,
+        error: 'Only the mentor can propose a reschedule.',
+      });
+    }
+
+    if (callRequest.status !== 'accepted' || callRequest.paymentStatus !== 'paid') {
+      return res.status(400).json({
+        success: false,
+        error: 'Only confirmed paid upcoming sessions can be rescheduled.',
+      });
+    }
+
+    const sessionState = callRequest.videoSession?.status || 'waiting';
+    if (
+      sessionState !== 'waiting' ||
+      (callRequest.videoSession?.bothConnectedSeconds || 0) > 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Calls that have already started or finished cannot be rescheduled.',
+      });
+    }
+
+    if ((callRequest.rescheduleCount || 0) >= 1) {
+      return res.status(400).json({
+        success: false,
+        error:
+          'This booking has already been rescheduled once. Use Cancel & Refund if you cannot attend.',
+      });
+    }
+
+    if (callRequest.rescheduleProposal?.status === 'pending') {
+      return res.status(400).json({
+        success: false,
+        error:
+          'A reschedule request is already waiting for the learner to respond.',
+      });
+    }
+
+    const currentStartMs = callRequest.scheduledAt
+      ? new Date(callRequest.scheduledAt).getTime()
+      : 0;
+    const fifteenMinsMs = 15 * 60 * 1000;
+    if (currentStartMs > 0 && currentStartMs - Date.now() < fifteenMinsMs) {
+      return res.status(400).json({
+        success: false,
+        error:
+          'Rescheduling is locked within 15 minutes of the scheduled start time.',
+      });
+    }
+
+    if (!Array.isArray(proposedSlots) || proposedSlots.length === 0 || proposedSlots.length > 3) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please propose between 1 and 3 new time slots.',
+      });
+    }
+
+    const durMins = Number(callRequest.durationMinutes) || 30;
+    const parsedDates = [];
+    const seenMs = new Set();
+
+    for (const rawSlot of proposedSlots) {
+      const slotMs = new Date(rawSlot).getTime();
+      if (Number.isNaN(slotMs)) {
+        return res.status(400).json({
+          success: false,
+          error: 'One of the proposed time slots is invalid.',
+        });
+      }
+      if (slotMs < Date.now() + 15 * 60 * 1000) {
+        return res.status(400).json({
+          success: false,
+          error: 'Every proposed slot must be at least 15 minutes in the future.',
+        });
+      }
+      if (seenMs.has(slotMs)) continue;
+      seenMs.add(slotMs);
+
+      const conflict = await findOverlappingBooking(
+        callRequest.recipient,
+        slotMs,
+        slotMs + durMins * 60 * 1000,
+        callRequest._id,
+        { includePending: false }
+      );
+      if (conflict) {
+        return res.status(409).json({
+          success: false,
+          error: `Proposed slot (${formatIST(slotMs)}) overlaps with another confirmed call.`,
+        });
+      }
+      parsedDates.push(new Date(slotMs));
+    }
+
+    const cleanReason =
+      typeof reason === 'string' && reason.trim()
+        ? reason.trim().slice(0, 300)
+        : 'Schedule clash — mentor proposed new time slots';
+
+    callRequest.rescheduleProposal = {
+      status: 'pending',
+      proposedBy: 'expert',
+      proposedSlots: parsedDates.sort((a, b) => a.getTime() - b.getTime()),
+      reason: cleanReason,
+      proposedAt: new Date(),
+      previousScheduledAt: callRequest.scheduledAt,
+    };
+    callRequest.markModified('rescheduleProposal');
+    await callRequest.save();
+
+    callRequest = await CallRequest.findById(req.params.id)
+      .select('-videoSession.processedWebhookIds')
+      .populate('requester', 'name email slug profileImage expoPushToken')
+      .populate('recipient', 'name email slug profileImage expoPushToken');
+
+    try {
+      const student = callRequest.requester;
+      const expert = callRequest.recipient;
+      const slotsListText = parsedDates.map((d, i) => `${i + 1}. ${formatIST(d)} IST`).join('\n');
+
+      await Promise.all([
+        sendPushNotification(
+          student._id,
+          '📅 Reschedule Request from Mentor',
+          `${expert.name} proposed ${parsedDates.length} new time(s) for "${callRequest.topic}". Tap Bookings to pick a slot or claim a 100% refund.`
+        ),
+        student.email &&
+          sendEmail({
+            email: student.email,
+            priority: 'critical',
+            subject: `📅 ${expert.name} requested to reschedule your 1:1 call`,
+            message: `Hi ${student.name.split(' ')[0]},\n\n${expert.name} requested to reschedule your ${durMins}-min session ("${callRequest.topic}").\n\nReason: "${cleanReason}"\n\nProposed New Time(s):\n${slotsListText}\n\nOpen the YBC app → Bookings tab to confirm a new time (₹0 extra charge) or decline for an automatic 100% Refund Wallet credit.\n\nYour YBC Team`,
+          }),
+      ]);
+    } catch (notifyErr) {
+      console.error('Reschedule notification warning:', notifyErr.message);
+    }
+
+    res.status(200).json({ success: true, data: callRequest });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// =========================================================================
+// LEARNER RESPONDS TO RESCHEDULE (ACCEPT NEW SLOT OR DECLINE FOR 100% REFUND)
+// @route PUT /api/v1/requests/:id/reschedule/respond
+// =========================================================================
+exports.respondToReschedule = async (req, res, next) => {
+  try {
+    const { action, selectedSlot } = req.body;
+
+    if (!['accept', 'decline'].includes(action)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Action must be either "accept" or "decline".',
+      });
+    }
+
+    let callRequest = await CallRequest.findById(req.params.id);
+    if (!callRequest) {
+      return res.status(404).json({ success: false, error: 'Booking not found.' });
+    }
+
+    if (callRequest.requester.toString() !== req.user.id) {
+      return res.status(403).json({
+        success: false,
+        error: 'Only the learner can respond to a mentor reschedule request.',
+      });
+    }
+
+    if (callRequest.status !== 'accepted' || callRequest.paymentStatus !== 'paid') {
+      return res.status(400).json({
+        success: false,
+        error: 'This booking is no longer an active paid session.',
+      });
+    }
+
+    if (callRequest.rescheduleProposal?.status !== 'pending') {
+      return res.status(400).json({
+        success: false,
+        error: 'There is no pending reschedule request on this booking.',
+      });
+    }
+
+    const durMins = Number(callRequest.durationMinutes) || 30;
+
+    if (action === 'accept') {
+      if (!selectedSlot) {
+        return res.status(400).json({
+          success: false,
+          error: 'Please choose one of the mentor’s proposed time slots.',
+        });
+      }
+
+      const selectedMs = new Date(selectedSlot).getTime();
+      if (Number.isNaN(selectedMs) || selectedMs < Date.now() + 5 * 60 * 1000) {
+        return res.status(400).json({
+          success: false,
+          error: 'Selected time slot is no longer in the future. You may decline for a 100% refund.',
+        });
+      }
+
+      const validMatch = (callRequest.rescheduleProposal.proposedSlots || []).some(
+        (d) => Math.abs(new Date(d).getTime() - selectedMs) < 60 * 1000
+      );
+      if (!validMatch) {
+        return res.status(400).json({
+          success: false,
+          error: 'Selected slot does not match the mentor’s proposed options.',
+        });
+      }
+
+      const endMs = selectedMs + durMins * 60 * 1000;
+
+      const lockResult = await withExpertSlotLock(callRequest.recipient, async () => {
+        const conflict = await findOverlappingBooking(
+          callRequest.recipient,
+          selectedMs,
+          endMs,
+          callRequest._id,
+          { includePending: false }
+        );
+        if (conflict) {
+          return { conflict: true };
+        }
+
+        callRequest.scheduledAt = new Date(selectedMs);
+        callRequest.scheduledEndAt = new Date(endMs);
+        callRequest.reminderEmailSent = false;
+        callRequest.rescheduleCount = (callRequest.rescheduleCount || 0) + 1;
+        callRequest.rescheduleProposal.status = 'accepted';
+        callRequest.rescheduleProposal.respondedAt = new Date();
+        callRequest.markModified('rescheduleProposal');
+        ensureBookingVideoSession(callRequest);
+        await callRequest.save();
+        return { conflict: false };
+      });
+
+      if (lockResult.conflict) {
+        return res.status(409).json({
+          success: false,
+          error: 'That slot was just booked by someone else. Please pick another proposed slot or claim a 100% refund.',
+        });
+      }
+    } else {
+      const proposalReason = callRequest.rescheduleProposal?.reason || 'Schedule change';
+      callRequest.status = 'cancelled';
+      callRequest.cancelledBy = 'expert';
+      callRequest.cancelReason = `Mentor requested reschedule (${proposalReason}) — Learner chose 100% refund`;
+      callRequest.cancelledAt = new Date();
+      callRequest.paymentStatus = 'failed';
+      ensureBookingVideoSession(callRequest);
+      callRequest.videoSession.status = 'expert_no_show';
+      callRequest.videoSession.completionReason = 'expert_reschedule_declined_refund';
+      callRequest.zoomMeeting.status = 'expert_no_show';
+      callRequest.rescheduleProposal.status = 'declined';
+      callRequest.rescheduleProposal.respondedAt = new Date();
+      callRequest.markModified('videoSession');
+      callRequest.markModified('zoomMeeting');
+      callRequest.markModified('rescheduleProposal');
+      await callRequest.save();
+    }
+
+    callRequest = await CallRequest.findById(req.params.id)
+      .select('-videoSession.processedWebhookIds')
+      .populate('requester', 'name email slug profileImage expoPushToken')
+      .populate('recipient', 'name email slug profileImage expoPushToken');
+
+    try {
+      const student = callRequest.requester;
+      const expert = callRequest.recipient;
+      const newIst = formatIST(callRequest.scheduledAt);
+
+if (action === 'accept') {
+        await Promise.all([
+          sendPushNotification(
+            expert._id,
+            '✅ Reschedule Confirmed!',
+            `${student.name} confirmed the new time: ${newIst} IST for "${callRequest.topic}".`
+          ),
+          callRequest.googleCalendarEventId &&
+            (async () => {
+              const mentorProfile = await Profile.findOne({
+                user: expert._id,
+              }).select('googleCalendar');
+              if (mentorProfile?.googleCalendar?.isConnected) {
+                await updateCalendarEvent(mentorProfile, callRequest.googleCalendarEventId, {
+                  scheduledAt: callRequest.scheduledAt,
+                  durationMinutes: durMins,
+                  topic: callRequest.topic,
+                });
+              }
+            })(),
+        ]);
+      } else {
+        await Promise.all([
+          callRequest.googleCalendarEventId &&
+            (async () => {
+              const mentorProfile = await Profile.findOne({
+                user: expert._id,
+              }).select('googleCalendar');
+              if (mentorProfile?.googleCalendar?.isConnected) {
+                await deleteCalendarEvent(mentorProfile, callRequest.googleCalendarEventId);
+                await CallRequest.updateOne(
+                  { _id: callRequest._id },
+                  { $set: { googleCalendarEventId: '' } }
+                );
+              }
+            })(),
+          sendPushNotification(
+            expert._id,
+            'Reschedule Declined • Session Refunded',
+            `${student.name} could not make the new times for "${callRequest.topic}". 100% refund was issued to the learner.`
+          ),
+          sendPushNotification(
+            student._id,
+            '💰 100% Refund Credited to Wallet',
+            `Your ₹${callRequest.amount} for "${callRequest.topic}" is now in your Refund Wallet ready to withdraw.`
+          ),
+          student.email &&
+            sendEmail({
+              email: student.email,
+              priority: 'critical',
+              subject: `💰 100% Refund Credited (₹${callRequest.amount}) — YBC`,
+              message: `Hi ${student.name.split(' ')[0]},\n\nSince the rescheduled times did not work for your session ("${callRequest.topic}") with ${expert.name}, your booking has been cancelled and 100% of ₹${callRequest.amount} has been credited to your YBC Refund Wallet.\n\nOpen My Wallet in the app to claim it directly to your UPI.\n\nYour YBC Team`,
+            }),
+        ]);
+      }
+    } catch (notifyErr) {
+      console.error('Reschedule response notification warning:', notifyErr.message);
+    }
+
+    res.status(200).json({ success: true, data: callRequest });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// =========================================================================
+// CREATE QUICK QUESTION / RESUME CHECK (₹49–₹999 ASYNC Q&A, ZERO VIDEO COST)
+// @route POST /api/v1/requests/quick-question
+// =========================================================================
+exports.createQuickQuestion = async (req, res, next) => {
+  try {
+    const { recipientId, topic, questionText, attachmentUrl } = req.body || {};
+
+    if (!recipientId || !mongoose.Types.ObjectId.isValid(recipientId)) {
+      return res.status(400).json({ success: false, error: 'Valid mentor ID is required.' });
+    }
+    if (String(req.user.id) === String(recipientId)) {
+      return res.status(400).json({ success: false, error: 'Cannot send a question to yourself.' });
+    }
+    if (typeof topic !== 'string' || !topic.trim()) {
+      return res.status(400).json({ success: false, error: 'Please enter a short question title.' });
+    }
+    if (typeof questionText !== 'string' || questionText.trim().length < 10) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please write at least 10 characters explaining your question.',
+      });
+    }
+
+    const expertProfile = await Profile.findOne({ user: recipientId }).lean();
+    if (!expertProfile || expertProfile.role !== 'expert') {
+      return res.status(404).json({ success: false, error: 'Mentor profile not found.' });
+    }
+
+    if (!expertProfile.quickQuestion?.isEnabled) {
+      return res.status(400).json({
+        success: false,
+        error: 'This mentor has not enabled Quick Questions right now.',
+      });
+    }
+
+    const price = Math.max(
+      49,
+      Math.min(999, Math.round(Number(expertProfile.quickQuestion.price) || 99))
+    );
+    const replyWindowHours = [24, 48, 72].includes(
+      Number(expertProfile.quickQuestion.replyWindowHours)
+    )
+      ? Number(expertProfile.quickQuestion.replyWindowHours)
+      : 48;
+
+    const cleanAttachment =
+      typeof attachmentUrl === 'string' && attachmentUrl.trim()
+        ? attachmentUrl.trim().slice(0, 500)
+        : '';
+
+    const created = await CallRequest.create({
+      requester: req.user.id,
+      recipient: recipientId,
+      requestType: 'quick_question',
+      isInstantBooking: true,
+      topic: topic.trim().slice(0, 100),
+      message: questionText.trim().slice(0, 500),
+      amount: price,
+      status: 'holding',
+      paymentStatus: 'pending',
+      expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+      quickQuestion: {
+        questionText: questionText.trim().slice(0, 1500),
+        attachmentUrl: cleanAttachment,
+        replyWindowHours,
+      },
+    });
+
+    res.status(201).json({ success: true, data: created });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// =========================================================================
+// MENTOR REPLIES TO QUICK QUESTION (COMPLETES & UNLOCKS 90% PAYOUT)
+// @route POST /api/v1/requests/:id/quick-reply
+// =========================================================================
+exports.replyToQuickQuestion = async (req, res, next) => {
+  try {
+    const { replyText, replyLink } = req.body || {};
+
+    if (typeof replyText !== 'string' || replyText.trim().length < 10) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please write a helpful reply of at least 10 characters.',
+      });
+    }
+
+    let callRequest = await CallRequest.findById(req.params.id);
+    if (!callRequest) {
+      return res.status(404).json({ success: false, error: 'Quick Question not found.' });
+    }
+
+    if (callRequest.recipient.toString() !== req.user.id) {
+      return res.status(403).json({
+        success: false,
+        error: 'Only the mentor can reply to this Quick Question.',
+      });
+    }
+
+    if (callRequest.requestType !== 'quick_question') {
+      return res.status(400).json({
+        success: false,
+        error: 'This booking is not a Quick Question.',
+      });
+    }
+
+    if (callRequest.status !== 'accepted' || callRequest.paymentStatus !== 'paid') {
+      return res.status(400).json({
+        success: false,
+        error: 'This Quick Question is not active for reply.',
+      });
+    }
+
+    if (
+      callRequest.quickQuestion?.dueAt &&
+      new Date(callRequest.quickQuestion.dueAt).getTime() <= Date.now()
+    ) {
+      await expireOverdueQuickQuestions(req.user.id);
+      return res.status(400).json({
+        success: false,
+        error: 'The reply deadline passed and 100% was refunded to the learner.',
+      });
+    }
+
+    const cleanReply = replyText.trim().slice(0, 2500);
+    const cleanReplyLink =
+      typeof replyLink === 'string' && replyLink.trim()
+        ? replyLink.trim().slice(0, 500)
+        : '';
+
+    callRequest.quickQuestion = {
+      ...(callRequest.quickQuestion?.toObject?.() || callRequest.quickQuestion || {}),
+      replyText: cleanReply,
+      replyLink: cleanReplyLink,
+      repliedAt: new Date(),
+    };
+    callRequest.status = 'completed';
+    callRequest.paymentStatus = 'payout_ready';
+    callRequest.markModified('quickQuestion');
+    await callRequest.save();
+
+    callRequest = await CallRequest.findById(req.params.id)
+      .select('-videoSession.processedWebhookIds')
+      .populate('requester', 'name email slug profileImage expoPushToken')
+      .populate('recipient', 'name email slug profileImage expoPushToken');
+
+    try {
+      const student = callRequest.requester;
+      const expert = callRequest.recipient;
+      await Promise.all([
+        sendPushNotification(
+          student._id,
+          `💬 ${expert.name} Replied to Your Question!`,
+          `Tap Bookings to read ${expert.name}'s answer to "${callRequest.topic}".`
+        ),
+        student.email &&
+          sendEmail({
+            email: student.email,
+            priority: 'critical',
+            subject: `💬 ${expert.name} replied to your Quick Question on YBC`,
+            message: `Hi ${student.name.split(' ')[0]},\n\n${expert.name} has answered your Quick Question ("${callRequest.topic}"):\n\n"${cleanReply}"${
+              cleanReplyLink ? `\n\nResource Link: ${cleanReplyLink}` : ''
+            }\n\nOpen the YBC app → Bookings tab to read it anytime and leave a rating.\n\nYour YBC Team`,
+          }),
+      ]);
+    } catch (notifyErr) {
+      console.error('Quick reply notification warning:', notifyErr.message);
+    }
+
+    res.status(200).json({ success: true, data: callRequest });
   } catch (error) {
     next(error);
   }

@@ -1,42 +1,45 @@
+// backend/src/routes/requestRoutes.js
 const express = require('express');
-const { 
-  createCallRequest, 
-  getRequests, 
-  updateRequestStatus,
+const router = express.Router();
+const {
+  createCallRequest,
   createInstantHold,
+  getRequests,
+  updateRequestStatus,
   submitReview,
-  getExpertReviews, // 🚨 NEW: Fetch Reviews
-  deleteReview,    // 🚨 NEW: Delete Review
-  sendNudge
+  deleteReview,
+  getExpertReviews,
+  sendNudge,
+  proposeReschedule,
+  respondToReschedule,
+  createQuickQuestion,
+  replyToQuickQuestion,
 } = require('../controllers/requestController');
 const { protect } = require('../middlewares/authMiddleware');
 
-const router = express.Router();
 
-// Apply protection to all routes in this file
-router.use(protect);
-
-router.route('/')
-  .post(createCallRequest)
-  .get(getRequests);
-
-// 🚨 NEW: Public (but protected) route to fetch an expert's reviews and stats
+// Publicly readable mentor reviews (works for both app & ybconnect.in/u/slug)
 router.get('/expert/:expertId/reviews', getExpertReviews);
 
-router.route('/:id/status')
-  .put(updateRequestStatus);
+// All booking, reschedule & quick-question actions require authentication
+router.use(protect);
 
-// Instant Booking Temporary Hold
+// Bookings & Instant-Hold (Approval-First or Auto-Accept)
+router.route('/').post(createCallRequest).get(getRequests);
 router.post('/instant-hold', createInstantHold);
+router.put('/:id/status', updateRequestStatus);
 
-// 🚨 UPDATED: Chained the POST (submit) and DELETE (remove) methods to the review route
-router.route('/:id/review')
-  .post(submitReview)
-  .delete(deleteReview);
+// Quick Question / Resume Check (₹49–₹999 Async Q&A)
+router.post('/quick-question', createQuickQuestion);
+router.post('/:id/quick-reply', replyToQuickQuestion);
 
+// Mentor Reschedule & Learner Response
+router.post('/:id/reschedule', proposeReschedule);
+router.put('/:id/reschedule/respond', respondToReschedule);
 
-  router.post('/:id/nudge', sendNudge);
-
-  
+// Reviews & Call Reminders
+router.post('/:id/review', submitReview);
+router.delete('/:id/review', deleteReview);
+router.post('/:id/nudge', sendNudge);
 
 module.exports = router;

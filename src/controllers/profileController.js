@@ -12,6 +12,7 @@ const generateUniqueSlug = require('../utils/generateSlug');
 const Idea = require('../models/Idea');
 const sendEmail = require('../utils/emailHelper');
 const sendPushNotification = require('../utils/pushHelper');
+const { getBusyIntervals } = require('../utils/googleCalendarHelper');
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
@@ -47,7 +48,7 @@ const DEFAULT_TIERS = [10, 20, 30, 40, 60].map((d) => ({
 }));
 
 const PUBLIC_PROFILE_EXCLUSIONS =
-  '-accountNumber -ifscCode -razorpayAccountId -phoneNumber -zoomCredentials -mentorApplication -mentorFeeStatus';
+  '-accountNumber -ifscCode -razorpayAccountId -phoneNumber -zoomCredentials -googleCalendar -mentorApplication -mentorFeeStatus';
 
 const PUBLIC_ORG_CARD_FIELDS = '_id name slug orgType tagline category city logoUrl coverTheme';
 
@@ -369,6 +370,20 @@ const buildCleanScheduleRules = (scheduleRules) => {
   };
 };
 
+const buildCleanQuickQuestion = (raw, fallback = {}) => {
+  const parsed = safeJsonParse(raw, {});
+  const isEnabled = Boolean(parsed?.isEnabled);
+  const rawPrice = Math.round(Number(parsed?.price ?? fallback?.price ?? 99));
+  const price = Math.max(49, Math.min(999, Number.isFinite(rawPrice) ? rawPrice : 99));
+  const rawHours = Number(parsed?.replyWindowHours ?? fallback?.replyWindowHours ?? 48);
+  const replyWindowHours = [24, 48, 72].includes(rawHours) ? rawHours : 48;
+  const promptHint = sanitizeString(
+    parsed?.promptHint ?? fallback?.promptHint ?? '',
+    200
+  );
+  return { isEnabled, price, replyWindowHours, promptHint };
+};
+
 // @desc    Get current logged-in user's own profile (Auto-unlocks if fee === 0 + attaches owned orgs)
 // @route   GET /api/v1/profile/me
 exports.getCurrentUserProfile = async (req, res, next) => {
@@ -435,7 +450,7 @@ exports.getCurrentUserProfile = async (req, res, next) => {
       );
     }
 
-  const [ownedOrganizations, mentorStats] = await Promise.all([
+    const [ownedOrganizations, mentorStats] = await Promise.all([
       fetchApprovedOrgsForUser(req.user.id),
       profile.role === 'expert' ? fetchMentorCallStats(req.user.id) : Promise.resolve(null),
     ]);
@@ -606,6 +621,15 @@ exports.submitMentorApplication = async (req, res, next) => {
     }
     if (body.scheduleRules) {
       setPayload.scheduleRules = buildCleanScheduleRules(body.scheduleRules);
+    }
+    if (body.autoAcceptBookings !== undefined) {
+      setPayload.autoAcceptBookings = Boolean(body.autoAcceptBookings);
+    }
+    if (body.quickQuestion !== undefined) {
+      setPayload.quickQuestion = buildCleanQuickQuestion(
+        body.quickQuestion,
+        existingProfile?.quickQuestion
+      );
     }
 
     if (
@@ -1072,6 +1096,8 @@ exports.upsertProfile = async (req, res, next) => {
       availability,
       scheduleRules,
       sessionPricing,
+      autoAcceptBookings,
+      quickQuestion,
       yearsOfExperience,
       languages,
       achievements,
@@ -1200,6 +1226,16 @@ exports.upsertProfile = async (req, res, next) => {
 
     if (scheduleRules) {
       profileFields.scheduleRules = buildCleanScheduleRules(scheduleRules);
+    }
+
+    if (autoAcceptBookings !== undefined) {
+      profileFields.autoAcceptBookings = Boolean(autoAcceptBookings);
+    }
+    if (quickQuestion !== undefined) {
+      profileFields.quickQuestion = buildCleanQuickQuestion(
+        quickQuestion,
+        existingProfile?.quickQuestion
+      );
     }
 
     if (skills !== undefined) profileFields.skills = sanitizeStringArray(skills, 25, 50);
@@ -1354,7 +1390,7 @@ exports.getProfileByUserId = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Profile not found for this user' });
     }
 
-   const [ownedOrganizations, mentorStats] = await Promise.all([
+    const [ownedOrganizations, mentorStats] = await Promise.all([
       fetchApprovedOrgsForUser(req.params.userId),
       profile.role === 'expert'
         ? fetchMentorCallStats(req.params.userId)
@@ -1407,7 +1443,7 @@ exports.getProfileBySlug = async (req, res) => {
       });
     }
 
-  const mentorStats =
+    const mentorStats =
       profile.role === 'expert' ? await fetchMentorCallStats(user._id) : null;
 
     res.status(200).json({
@@ -1445,7 +1481,7 @@ exports.getProfileByAnyId = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Profile not found' });
     }
 
-   const ownerUserId = profile.user?._id || profile.user;
+    const ownerUserId = profile.user?._id || profile.user;
     const [ownedOrganizations, mentorStats] = await Promise.all([
       fetchApprovedOrgsForUser(ownerUserId),
       profile.role === 'expert' ? fetchMentorCallStats(ownerUserId) : Promise.resolve(null),
@@ -1653,6 +1689,7 @@ exports.updateProfileImage = async (req, res) => {
     res.status(500).json({ success: false, error: 'Failed to update image' });
   }
 };
+
 // @desc    Generate a secure Cloudinary signed upload signature (Supports profile, cover & portfolio)
 // @route   GET /api/v1/profile/upload-signature?type=profile|cover|portfolio&existingUrl=...
 exports.getUploadSignature = async (req, res) => {
@@ -1778,8 +1815,8 @@ const getISTDateParts = (dateObj) => {
   };
 };
 
-// @desc    Dynamic Multi-Duration & Range-Safe Slot Generator (IST)
-// @route   GET /api/v1/profile/user/:id/slots?duration=30
+// @desc    Dynamic Multi-Duration & Range-Safe Slot Generator (IST, with Live Pending/Booked Status)
+// @route   GET /api/v1/profile/user/:id/slots?duration=30&includeStatus=true
 exports.getExpertSlots = async (req, res) => {
   try {
     const { id: expertId } = req.params;
@@ -1787,6 +1824,7 @@ exports.getExpertSlots = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Invalid expert ID' });
     }
 
+    const viewerUserId = req.user ? String(req.user._id || req.user.id || '') : '';
     const requestedDuration = Number(req.query.duration) || 30;
     const profile = await Profile.findOne({ user: expertId });
 
@@ -1799,6 +1837,7 @@ exports.getExpertSlots = async (req, res) => {
     }
 
     const bufferDuration = Math.max(0, Number(profile?.scheduleRules?.bufferDuration) || 0);
+    const bufferMs = bufferDuration * 60 * 1000;
     const dateOverrides = profile?.scheduleRules?.dateOverrides || [];
     const blackoutDates = (profile?.scheduleRules?.blackoutDates || []).map((d) =>
       getISTDateParts(new Date(d)).dateStr
@@ -1809,33 +1848,98 @@ exports.getExpertSlots = async (req, res) => {
       : Number(profile?.scheduleRules?.sessionDuration) || 30;
 
     const now = new Date();
-    const minimumBookableMs = now.getTime() + 10 * 60 * 1000;
-    const horizonMs = now.getTime() + 14 * 24 * 60 * 60 * 1000;
+    const nowMs = now.getTime();
+    const minimumBookableMs = nowMs + 10 * 60 * 1000;
+    const horizonMs = nowMs + 14 * 24 * 60 * 60 * 1000;
 
-    const existingRequests = await CallRequest.collection
-      .find({
-        recipient: new mongoose.Types.ObjectId(expertId),
-        status: 'accepted',
-        scheduledAt: {
-          $gte: new Date(now.getTime() - 2 * 60 * 60 * 1000),
-          $lte: new Date(horizonMs),
-        },
-      })
-      .toArray();
+    // Fetch existing YBC bookings & mentor's Google Calendar busy times in parallel
+    const [existingRequests, googleBusyIntervals] = await Promise.all([
+      CallRequest.collection
+        .find(
+          {
+            recipient: new mongoose.Types.ObjectId(expertId),
+            status: { $in: ['pending', 'holding', 'accepted', 'completed'] },
+            scheduledAt: {
+              $gte: new Date(nowMs - 2 * 60 * 60 * 1000),
+              $lte: new Date(horizonMs),
+            },
+          },
+          {
+            projection: {
+              requester: 1,
+              requestType: 1,
+              status: 1,
+              paymentStatus: 1,
+              scheduledAt: 1,
+              scheduledEndAt: 1,
+              durationMinutes: 1,
+              expiresAt: 1,
+            },
+          }
+        )
+        .toArray(),
+      profile?.googleCalendar?.isConnected
+        ? getBusyIntervals(
+            profile,
+            new Date(nowMs).toISOString(),
+            new Date(horizonMs).toISOString()
+          )
+        : Promise.resolve([]),
+    ]);
 
-    const bookedIntervals = existingRequests.map((reqItem) => {
+    const occupiedIntervals = [];
+    for (const reqItem of existingRequests) {
+      if (!reqItem.scheduledAt) continue;
+      if (reqItem.requestType === 'quick_question') continue;
+
+      if (
+        reqItem.status === 'holding' &&
+        reqItem.expiresAt &&
+        new Date(reqItem.expiresAt).getTime() <= nowMs
+      ) {
+        continue;
+      }
+
+      const isPaid = [
+        'paid',
+        'payout_ready',
+        'payout_processing',
+        'payout_completed',
+      ].includes(reqItem.paymentStatus);
+
+      // Ignore refunded / failed bookings
+      if (['failed', 'refunded', 'refund_processing'].includes(reqItem.paymentStatus)) {
+        continue;
+      }
+
       const startMs = new Date(reqItem.scheduledAt).getTime();
+      if (Number.isNaN(startMs)) continue;
+
+      // Ignore expired unpaid pending/accepted requests whose start time already passed
+      if (startMs < nowMs && !isPaid) {
+        continue;
+      }
+
       const durMins = Number(reqItem.durationMinutes) || 30;
       const endMs = reqItem.scheduledEndAt
         ? new Date(reqItem.scheduledEndAt).getTime()
         : startMs + durMins * 60 * 1000;
-      return {
-        startMs,
-        endMs: endMs + bufferDuration * 60 * 1000,
-      };
-    });
 
-    const availableSlots = [];
+      const itemStatus =
+        reqItem.status === 'accepted' || reqItem.status === 'completed' || isPaid
+          ? 'booked'
+          : 'requested';
+
+      occupiedIntervals.push({
+        startMs,
+        endMs,
+        status: itemStatus,
+        requesterId: reqItem.requester ? String(reqItem.requester) : '',
+      });
+    }
+
+    const slotMap = new Map();
+    const statusPriority = { available: 0, requested: 1, booked: 2 };
     const sessionMs = sessionDuration * 60 * 1000;
     const stepMinutes =
       bufferDuration > 0
@@ -1846,7 +1950,7 @@ exports.getExpertSlots = async (req, res) => {
     const stepMs = stepMinutes * 60 * 1000;
 
     for (let d = 0; d < 14; d++) {
-      const targetInstant = new Date(now.getTime() + d * 24 * 60 * 60 * 1000);
+      const targetInstant = new Date(nowMs + d * 24 * 60 * 60 * 1000);
       const { dateStr, dayOfWeek } = getISTDateParts(targetInstant);
 
       if (blackoutDates.includes(dateStr)) continue;
@@ -1878,13 +1982,52 @@ exports.getExpertSlots = async (req, res) => {
 
         while (candidateStartMs + sessionMs <= windowEndMs) {
           const candidateEndMs = candidateStartMs + sessionMs;
-          const isPastNoticePeriod = candidateStartMs >= minimumBookableMs;
-          const hasOverlap = bookedIntervals.some(
-            (interval) => candidateStartMs < interval.endMs && candidateEndMs > interval.startMs
-          );
 
-          if (isPastNoticePeriod && !hasOverlap) {
-            availableSlots.push(new Date(candidateStartMs));
+       if (candidateStartMs >= minimumBookableMs) {
+            // Hide slots where mentor is busy on their connected Google Calendar
+            const blockedByGoogle = googleBusyIntervals.some(
+              (busy) =>
+                candidateStartMs < busy.endMs + bufferMs &&
+                candidateEndMs + bufferMs > busy.startMs
+            );
+            if (blockedByGoogle) {
+              candidateStartMs += stepMs;
+              continue;
+            }
+
+            const overlaps = occupiedIntervals.filter(
+              (interval) =>
+                candidateStartMs < interval.endMs + bufferMs &&
+                candidateEndMs + bufferMs > interval.startMs
+            );
+
+            let slotStatus = 'available';
+            let isMine = false;
+
+            const bookedOverlaps = overlaps.filter((o) => o.status === 'booked');
+            if (bookedOverlaps.length > 0) {
+              slotStatus = 'booked';
+              isMine = Boolean(
+                viewerUserId && bookedOverlaps.some((o) => o.requesterId === viewerUserId)
+              );
+            } else if (overlaps.length > 0) {
+              slotStatus = 'requested';
+              isMine = Boolean(
+                viewerUserId && overlaps.some((o) => o.requesterId === viewerUserId)
+              );
+            }
+
+            const existingEntry = slotMap.get(candidateStartMs);
+            if (
+              !existingEntry ||
+              statusPriority[slotStatus] > statusPriority[existingEntry.status]
+            ) {
+              slotMap.set(candidateStartMs, {
+                time: new Date(candidateStartMs).toISOString(),
+                status: slotStatus,
+                isMine,
+              });
+            }
           }
 
           candidateStartMs += stepMs;
@@ -1892,14 +2035,22 @@ exports.getExpertSlots = async (req, res) => {
       });
     }
 
-    const uniqueSlotsMs = [...new Set(availableSlots.map((date) => date.getTime()))];
-    const finalCleanSlots = uniqueSlotsMs.map((ms) => new Date(ms)).sort((a, b) => a - b);
+    const sortedEntries = [...slotMap.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, entry]) => entry);
+
+    // Backward-compatible array of strictly available slot timestamps for older clients
+    const availableOnlyDates = sortedEntries
+      .filter((s) => s.status === 'available')
+      .map((s) => new Date(s.time));
 
     res.status(200).json({
       success: true,
       durationMinutes: sessionDuration,
       timezone: 'Asia/Kolkata',
-      data: finalCleanSlots,
+      autoAcceptBookings: Boolean(profile?.autoAcceptBookings),
+      data: availableOnlyDates,
+      slots: sortedEntries,
     });
   } catch (error) {
     console.error('Slot Generation Error:', error);

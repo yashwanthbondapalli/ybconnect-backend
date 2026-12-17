@@ -17,6 +17,23 @@ const CallRequestSchema = new mongoose.Schema(
     topic: { type: String, required: true, maxLength: 100 },
     message: { type: String, maxLength: 500 },
 
+    // ⚡ BOOKING MODE & 💬 QUICK QUESTION (₹49–₹999 ASYNC Q&A)
+    requestType: {
+      type: String,
+      enum: ['video_call', 'quick_question'],
+      default: 'video_call',
+    },
+    isInstantBooking: { type: Boolean, default: false },
+    quickQuestion: {
+      questionText: { type: String, maxLength: 1500 },
+      attachmentUrl: { type: String, maxLength: 500 },
+      replyText: { type: String, maxLength: 2500 },
+      replyLink: { type: String, maxLength: 500 },
+      repliedAt: { type: Date },
+      replyWindowHours: { type: Number, default: 48 },
+      dueAt: { type: Date },
+    },
+
     // Custom Offer / Negotiation Fields
     budget: {
       min: { type: Number },
@@ -24,7 +41,7 @@ const CallRequestSchema = new mongoose.Schema(
     },
     proposedSlots: [{ type: Date }],
 
-    // Optional TTL expiration (kept only if needed for legacy cleanup)
+    // TTL expiration (auto-cleans abandoned unpaid instant-booking / quick-question holds)
     expiresAt: { type: Date },
 
     status: {
@@ -42,6 +59,25 @@ const CallRequestSchema = new mongoose.Schema(
     cancelReason: { type: String, maxLength: 300 },
     cancelledAt: { type: Date },
 
+    // 🚀 MENTOR RESCHEDULE PROPOSAL (1 CHANCE PER BOOKING)
+    rescheduleCount: { type: Number, default: 0 },
+    rescheduleProposal: {
+      status: {
+        type: String,
+        enum: ['none', 'pending', 'accepted', 'declined'],
+        default: 'none',
+      },
+      proposedBy: {
+        type: String,
+        enum: ['expert', 'student'],
+      },
+      proposedSlots: [{ type: Date }],
+      reason: { type: String, maxLength: 300 },
+      proposedAt: { type: Date },
+      previousScheduledAt: { type: Date },
+      respondedAt: { type: Date },
+    },
+
     // 🚀 TIMING & DURATION FIELDS
     scheduledAt: { type: Date },
     scheduledEndAt: { type: Date },
@@ -52,9 +88,13 @@ const CallRequestSchema = new mongoose.Schema(
     },
     timezone: { type: String, default: 'Asia/Kolkata' },
 
-    // 🚀 PRICING & COMMISSION SNAPSHOT
-    amount: { type: Number },
+    // 🚀 ZERO-LOSS PRICING, SERVICE FEE & COMMISSION SNAPSHOT
+    baseAmount: { type: Number, default: 0 },
+    serviceAndVideoFee: { type: Number, default: 0 },
+    amount: { type: Number }, // Total INR charged to learner (baseAmount + serviceAndVideoFee)
     financials: {
+      baseAmount: { type: Number, default: 0 },
+      serviceAndVideoFee: { type: Number, default: 0 },
       grossAmount: { type: Number, default: 0 },
       platformFeePercent: { type: Number, default: 10 },
       platformFeeAmount: { type: Number, default: 0 },
@@ -62,8 +102,9 @@ const CallRequestSchema = new mongoose.Schema(
       currency: { type: String, default: 'INR' },
     },
 
-    reminderEmailSent: { type: Boolean, default: false },
+reminderEmailSent: { type: Boolean, default: false },
     nudgesSent: { type: Number, default: 0 },
+    googleCalendarEventId: { type: String, default: '' },
 
     // --- PAYMENT FIELDS ---
     paymentStatus: {
@@ -152,15 +193,33 @@ CallRequestSchema.pre('save', function () {
     this.scheduledEndAt = new Date(new Date(this.scheduledAt).getTime() + duration * 60 * 1000);
   }
 
-  if (typeof this.amount === 'number' && this.amount > 0) {
-    const gross = Math.round(this.amount);
+  const totalCharge = typeof this.amount === 'number' && this.amount > 0 ? Math.round(this.amount) : 0;
+  const savedFee =
+    typeof this.serviceAndVideoFee === 'number' && this.serviceAndVideoFee >= 0
+      ? Math.round(this.serviceAndVideoFee)
+      : 0;
+  const mentorBase =
+    typeof this.baseAmount === 'number' && this.baseAmount > 0
+      ? Math.round(this.baseAmount)
+      : Math.max(0, totalCharge - savedFee);
+
+  if (totalCharge > 0 || mentorBase > 0) {
+    const gross = totalCharge > 0 ? totalCharge : mentorBase + savedFee;
+    const base = mentorBase > 0 ? mentorBase : Math.max(0, gross - savedFee);
     const feePercent = this.financials?.platformFeePercent ?? 10;
-    const feeAmount = Math.round((gross * feePercent) / 100);
+    const feeAmount = Math.round((base * feePercent) / 100);
+
+    this.baseAmount = base;
+    this.serviceAndVideoFee = savedFee;
+    this.amount = gross;
+
     this.financials = {
+      baseAmount: base,
+      serviceAndVideoFee: savedFee,
       grossAmount: gross,
       platformFeePercent: feePercent,
       platformFeeAmount: feeAmount,
-      expertNetAmount: gross - feeAmount,
+      expertNetAmount: Math.max(0, base - feeAmount),
       currency: 'INR',
     };
   }
